@@ -20,7 +20,8 @@ limitations under the License.
 // temporary file, and naming conflicts are resolved by configurable strategies
 // (see Flow and the FindAvailableName functions). Destinations identical to
 // the source are deduplicated rather than rewritten. Replace is the explicit
-// opt-in operation for atomically overwriting an exact destination path.
+// opt-in operation for atomically overwriting an exact destination path;
+// ReplaceBytes and ReplaceFunc do the same for content you already hold.
 // Unlike the standard library, FileFlow creates missing destination directories
 // by default; set Flow.NoCreateDirs to require existing directories instead.
 package fileflow

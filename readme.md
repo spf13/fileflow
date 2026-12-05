@@ -13,6 +13,7 @@ The `fileflow` package provides utilities to safely move, copy, rename, and expl
 - **Path Creation**: Automatically creates directories for destination paths if they don't exist.
 - **Customizable Naming Strategy**: Flexible naming strategy for handling file conflicts through customizable functions.
 - **Explicit Atomic Replacement**: `Replace` overwrites an exact destination without suffixing, with destination-side staging for cross-filesystem moves.
+- **Safe Content Writes**: `ReplaceBytes` and `ReplaceFunc` write in-memory content to an exact path through a synced, permission-restricted staging file.
 
 ## Safety guarantees
 
@@ -118,6 +119,22 @@ fmt.Println("Published:", finalPath)
 
 Before publication, failure preserves the existing destination and source and cleans up destination-side staging. If a cross-filesystem publication succeeds but source removal fails, the returned path is `dst` together with `*ErrFailedRemovingOriginal`; the new destination is already committed. Existing `Move`, `Copy`, and `Rename` behavior is unchanged.
 
+### ReplaceBytes and ReplaceFunc
+`ReplaceBytes` and `ReplaceFunc` are the content-writing forms of `Replace`: they publish new bytes at exactly `dst` without a staged source file. `ReplaceFunc` streams the content through your writer instead of holding it in memory.
+
+```go
+if err := fileflow.ReplaceBytes("kennyb.toml", cfg, 0640); err != nil {
+    log.Fatal(err)
+}
+
+err := flow.ReplaceFunc("kennyb.toml", 0640, func(w io.Writer) error {
+    _, err := io.Copy(w, reader)
+    return err
+})
+```
+
+The content goes to a temporary file created with mode `0600` in `dst`'s directory, is synced, chmod-ed to `perm`, closed, and only then renamed onto `dst`; the directory is synced once the rename succeeds (a no-op on Windows). The destination therefore never exists with the staging mode or partial content, and an interrupted write leaves the old file intact with no staging file left behind. Errors wrap the underlying cause for `errors.Is`. If `dst` is a symlink, the link itself is replaced and its target is untouched. On Windows the rename overwrites an existing file (`MoveFileEx` with `MOVEFILE_REPLACE_EXISTING`) and `perm` only controls the read-only attribute. `Flow.ReplaceBytes` and `Flow.ReplaceFunc` respect `DirMode` and `NoCreateDirs`.
+
 ### Exists
 Reports whether an accessible regular file exists at the specified path. It returns false for directories.
 
@@ -209,7 +226,7 @@ type Flow struct {
 }
 ```
 
-The zero value is ready to use. A nil `FindAvailableName` uses `FindAvailableNameInc`, and a zero `DirMode` uses `0755`. `Flow` has `Move`, `MoveContext`, `Rename`, `Copy`, `CopyContext`, and `Replace` methods with the same signatures and behavior as the package-level functions, plus `CopyResult` and `MoveResult` (Flow-only, since `Verify` is off in the zero value); `Replace` ignores the naming strategy and deliberately overwrites the exact destination.
+The zero value is ready to use. A nil `FindAvailableName` uses `FindAvailableNameInc`, and a zero `DirMode` uses `0755`. `Flow` has `Move`, `MoveContext`, `Rename`, `Copy`, `CopyContext`, `Replace`, `ReplaceBytes`, and `ReplaceFunc` methods with the same signatures and behavior as the package-level functions, plus `CopyResult` and `MoveResult` (Flow-only, since `Verify` is off in the zero value); `Replace` ignores the naming strategy and deliberately overwrites the exact destination.
 
 FileFlow creates missing destination directories by default — a deliberate departure from `os.Rename` and OS defaults, which fail when the directory doesn't exist. Set `NoCreateDirs: true` to get standard-library behavior: operations then fail with the underlying `fs.ErrNotExist` instead of creating the directory. This is useful when, for example, the destination is a mount point that must already exist, so files can't be written to an accidentally-created directory on the wrong volume.
 
@@ -230,7 +247,7 @@ if err != nil {
 fmt.Println("File moved to:", finalPath)
 ```
 
-The package-level `Move`, `MoveContext`, `Rename`, `Copy`, `CopyContext`, and `Replace` functions remain available for simple usage and use the zero-value defaults. Per-instance `Flow` configuration replaces the mutable package globals from earlier versions; this is a breaking change.
+The package-level `Move`, `MoveContext`, `Rename`, `Copy`, `CopyContext`, `Replace`, `ReplaceBytes`, and `ReplaceFunc` functions remain available for simple usage and use the zero-value defaults. Per-instance `Flow` configuration replaces the mutable package globals from earlier versions; this is a breaking change.
 
 The maximum number of incrementing candidates is an internal constant of 100 and is not configurable.
 
