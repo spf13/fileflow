@@ -76,13 +76,27 @@ func TestRenameNoReplaceUnprivileged(t *testing.T) {
 }
 
 // unprivilegedDir returns a temporary directory the nobody user can write to.
+// The parent only needs traverse permission (0711), and its original mode is
+// restored so a root test run cannot leave the shared temp directory (often
+// /tmp with its sticky bit) altered for the whole machine.
 func unprivilegedDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	for _, d := range []string{filepath.Dir(dir), dir} {
-		if err := os.Chmod(d, 0777); err != nil {
-			t.Fatal(err)
+	parent := filepath.Dir(dir)
+	info, err := os.Stat(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0711); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(parent, info.Mode().Perm()|info.Mode()&os.ModeSticky); err != nil {
+			t.Errorf("restoring %s mode: %v", parent, err)
 		}
+	})
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatal(err)
 	}
 	return dir
 }
