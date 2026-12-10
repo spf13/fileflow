@@ -16,6 +16,11 @@ var testHookReplaceSync func(*os.File) error
 // rename. A non-nil error aborts the replacement.
 var testHookReplaceRename func(tmpName, dst string) error
 
+// testHookReplaceSyncDir, when non-nil, replaces the parent-directory sync
+// after a successful rename. It is set only by tests to exercise a sync
+// failure that returns an error while the new content is already published.
+var testHookReplaceSyncDir func(dir string) error
+
 // ReplaceBytes writes data to exactly dst, atomically replacing any existing
 // file there. It is the content-writing counterpart of [Replace]: nothing is
 // read from an existing destination, and no suffixed name is ever chosen.
@@ -114,7 +119,12 @@ func (f *Flow) ReplaceFunc(dst string, perm fs.FileMode, write func(io.Writer) e
 	}
 	published = true
 
-	if err := syncDir(filepath.Dir(dst)); err != nil {
+	dir := filepath.Dir(dst)
+	syncParent := syncDir
+	if testHookReplaceSyncDir != nil {
+		syncParent = func(string) error { return testHookReplaceSyncDir(dir) }
+	}
+	if err := syncParent(dir); err != nil {
 		return &os.PathError{Op: "replace", Path: dst, Err: err}
 	}
 	return nil

@@ -101,6 +101,32 @@ func TestReplaceBytesSyncFailurePreservesDestination(t *testing.T) {
 	assertNoStagingFiles(t, dir)
 }
 
+// A directory-sync failure after the rename is the one error path that leaves
+// the new content published: the caller gets a non-nil error and dst already
+// holds the new bytes.
+func TestReplaceBytesSyncDirFailureKeepsPublishedContent(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "deck")
+	writeReplacementFixture(t, dst, "old deck")
+	syncErr := errors.New("dir sync exploded")
+	testHookReplaceSyncDir = func(gotDir string) error {
+		if gotDir != dir {
+			t.Fatalf("hook dir = %q; want %q", gotDir, dir)
+		}
+		return syncErr
+	}
+	t.Cleanup(func() { testHookReplaceSyncDir = nil })
+	err := ReplaceBytes(dst, []byte("new deck"), 0600)
+	if !errors.Is(err, syncErr) {
+		t.Fatalf("ReplaceBytes error = %v; want %v", err, syncErr)
+	}
+	if errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("post-publish error = %v; want only the sync failure", err)
+	}
+	assertReplacementContents(t, dst, "new deck")
+	assertNoStagingFiles(t, dir)
+}
+
 // The staging file must already carry perm and the full content before it is
 // renamed: after publication there is no window with the 0600 staging mode.
 func TestReplaceBytesRenameFailureCleansUp(t *testing.T) {
