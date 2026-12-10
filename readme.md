@@ -137,7 +137,7 @@ func TestDeletesAreProofGated(t *testing.T) {
 }
 ```
 
-The guard checks `os.Remove`, `os.RemoveAll` and `syscall.Unlink` by default; `Config.Rules` replaces that set. Call sites are resolved through each file's imports, so aliased imports are caught, while a method named `Remove` on an unrelated value, the `delete` builtin, and `_test.go` files (unless `Config.IncludeTests` is set) are not. A function may opt in with `//deleteguard:allow <reason>` in its doc comment or body, and a package doc comment with that directive covers the whole file. Violations report `file:line:column`, the enclosing function, and the offending call.
+The guard checks `os.Remove`, `os.RemoveAll` and `syscall.Unlink` by default; `Config.Rules` replaces that set. References are resolved through each file's imports, so aliased imports and aliased functions (`var rm = os.Remove`) are caught, and a package-level function literal is attributed to the variable that holds it. A method named `Remove` on an unrelated value, the `delete` builtin, and `_test.go` files (unless `Config.IncludeTests` is set) are not. A function may opt in with `//deleteguard:allow <reason>` in its doc comment or body, and a package doc comment with that directive covers the whole file. Violations report `file:line:column`, the enclosing function, and the offending reference.
 
 ### Replace
 Use `Replace` when updating a canonical file such as `kennyb.toml`, where a conflict-suffixed filename would leave readers using the old content. This is a move: on success the source is consumed and the returned path is exactly `dst`, including when creating the destination for the first time.

@@ -15,9 +15,11 @@ limitations under the License.
 */
 
 // Package deleteguard structurally enforces that file deletion in a Go
-// repository is deliberate: every call to a delete function (by default
+// repository is deliberate: every use of a delete function (by default
 // os.Remove, os.RemoveAll and syscall.Unlink) must sit in a file and function
-// that the caller has explicitly allowed. It parses sources with go/ast, so it
+// that the caller has explicitly allowed. A use is a call or a bare reference,
+// so aliasing the function (var rm = os.Remove) is caught too, and a
+// package-level function literal is attributed to the variable that holds it. It parses sources with go/ast, so it
 // lives in its own package: importing fileflow alone never links the Go
 // parser into a binary.
 //
@@ -108,7 +110,7 @@ type Config struct {
 	IncludeTests bool
 }
 
-// Violation is one guarded delete call in a place that is not allowed.
+// Violation is one guarded delete reference in a place that is not allowed.
 type Violation struct {
 	File   string // slash-separated, relative to Config.Root
 	Line   int
@@ -118,7 +120,7 @@ type Violation struct {
 }
 
 func (v Violation) String() string {
-	return fmt.Sprintf("%s:%d:%d: %s calls %s", v.File, v.Line, v.Column, v.Func, v.Call)
+	return fmt.Sprintf("%s:%d:%d: %s uses %s", v.File, v.Line, v.Column, v.Func, v.Call)
 }
 
 // Violations is the error Check returns when it finds guarded deletes.
@@ -133,7 +135,7 @@ func (v *Violations) Error() string {
 		b.WriteString("\n\t")
 		b.WriteString(item.String())
 	}
-	b.WriteString("\nroute each call through a proof-gated delete, or add its function to Config.Allow or a //" + allowMarker + " comment with a reason")
+	b.WriteString("\nroute each use through a proof-gated delete, or add its function to Config.Allow or a //" + allowMarker + " comment with a reason")
 	return b.String()
 }
 
@@ -224,6 +226,19 @@ func skipDir(name string) bool {
 	return strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")
 }
 
+// scanner holds the per-file state of one guard run.
+type scanner struct {
+	file       *ast.File
+	fset       *token.FileSet
+	rel        string
+	rules      []Rule
+	imports    map[string]string
+	dotImports map[string]bool
+	allow      func(name string) bool
+	fileAllow  bool
+	found      []Violation
+}
+
 func checkFile(path, rel string, rules []Rule, allow Allow) ([]Violation, error) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
@@ -231,10 +246,16 @@ func checkFile(path, rel string, rules []Rule, allow Allow) ([]Violation, error)
 		return nil, err
 	}
 
+	s := &scanner{
+		file:       file,
+		fset:       fset,
+		rel:        rel,
+		rules:      rules,
+		imports:    map[string]string{},
+		dotImports: map[string]bool{},
+	}
 	// Resolve each import's local name to its import path, and collect dot
-	// imports so unqualified calls can be attributed.
-	imports := map[string]string{}
-	dotImports := map[string]bool{}
+	// imports so unqualified references can be attributed.
 	for _, spec := range file.Imports {
 		importPath := strings.Trim(spec.Path.Value, `"`)
 		local := filepath.Base(importPath)
@@ -243,73 +264,95 @@ func checkFile(path, rel string, rules []Rule, allow Allow) ([]Violation, error)
 		}
 		switch local {
 		case ".":
-			dotImports[importPath] = true
+			s.dotImports[importPath] = true
 		case "_":
 		default:
-			imports[local] = importPath
+			s.imports[local] = importPath
 		}
 	}
-
-	allowed := func(name string) bool {
+	s.allow = func(name string) bool {
 		return allow["*"][name] || allow["*"]["*"] || allow[rel][name] || allow[rel]["*"]
 	}
-	fileAllowed := allowed("*") || hasMarker(file.Doc)
+	s.fileAllow = s.allow("*") || hasMarker(file.Doc)
 
-	var found []Violation
 	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Body == nil {
-			continue
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if d.Body == nil {
+				continue
+			}
+			s.scan(d.Body, funcName(d), hasMarker(d.Doc))
+		case *ast.GenDecl:
+			// A package-level function literal is a delete path too: walk
+			// each var initializer and attribute it to the variable name.
+			if d.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range d.Specs {
+				value, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, expr := range value.Values {
+					owner := "<package-level var>"
+					if i < len(value.Names) {
+						owner = value.Names[i].Name
+					}
+					s.scan(expr, owner, hasMarker(d.Doc) || hasMarker(value.Doc))
+				}
+			}
 		}
-		funcAllowed := allowed(fn.Name.Name) || hasMarker(fn.Doc)
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			rule, ok := match(call, imports, dotImports, rules)
-			if !ok {
-				return true
-			}
-			if funcAllowed || fileAllowed || hasMarkerInRange(file, fn.Pos(), fn.End()) {
-				return true
-			}
-			pos := fset.Position(call.Pos())
-			found = append(found, Violation{
-				File:   rel,
-				Line:   pos.Line,
-				Column: pos.Column,
-				Func:   funcName(fn),
-				Call:   rule.String(),
-			})
-			return true
-		})
 	}
-	return found, nil
+	return s.found, nil
 }
 
-// match resolves call to a guarded rule through the file's imports. Only a
-// selector whose receiver is an imported package, or an unqualified name from
-// a dot import, can match: a method on a value never does.
-func match(call *ast.CallExpr, imports map[string]string, dotImports map[string]bool, rules []Rule) (Rule, bool) {
-	switch fun := call.Fun.(type) {
+// scan reports every reference to a guarded delete function within node,
+// whether it is called or aliased, unless the enclosing owner is allowed.
+func (s *scanner) scan(node ast.Node, owner string, extraAllow bool) {
+	permitted := s.fileAllow || extraAllow || s.allow(owner) ||
+		hasMarkerInRange(s.file, node.Pos(), node.End())
+	ast.Inspect(node, func(n ast.Node) bool {
+		rule, ok := s.match(n)
+		if !ok {
+			return true
+		}
+		if permitted {
+			return true
+		}
+		pos := s.fset.Position(n.Pos())
+		s.found = append(s.found, Violation{
+			File:   s.rel,
+			Line:   pos.Line,
+			Column: pos.Column,
+			Func:   owner,
+			Call:   rule.String(),
+		})
+		return true
+	})
+}
+
+// match resolves a reference to a guarded rule through the file's imports.
+// Only a selector whose receiver is an imported package, or an unqualified
+// name from a dot import, can match: a method on a value never does.
+func (s *scanner) match(n ast.Node) (Rule, bool) {
+	switch ref := n.(type) {
 	case *ast.SelectorExpr:
-		ident, ok := fun.X.(*ast.Ident)
+		ident, ok := ref.X.(*ast.Ident)
 		if !ok {
 			return Rule{}, false
 		}
-		importPath, ok := imports[ident.Name]
+		importPath, ok := s.imports[ident.Name]
 		if !ok {
 			return Rule{}, false
 		}
-		for _, rule := range rules {
-			if rule.ImportPath == importPath && rule.Func == fun.Sel.Name {
+		for _, rule := range s.rules {
+			if rule.ImportPath == importPath && rule.Func == ref.Sel.Name {
 				return rule, true
 			}
 		}
 	case *ast.Ident:
-		for _, rule := range rules {
-			if rule.Func == fun.Name && dotImports[rule.ImportPath] {
+		for _, rule := range s.rules {
+			if rule.Func == ref.Name && s.dotImports[rule.ImportPath] {
 				return rule, true
 			}
 		}

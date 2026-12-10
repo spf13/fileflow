@@ -79,7 +79,7 @@ func Clean(path string) error {
 	if got[0].Line == 0 || got[0].Column == 0 {
 		t.Errorf("violation has no line:column: %+v", got[0])
 	}
-	if msg := (&Violations{Items: got}).Error(); !strings.Contains(msg, "pkg/a.go:6:") || !strings.Contains(msg, "DeleteIt calls os.Remove") {
+	if msg := (&Violations{Items: got}).Error(); !strings.Contains(msg, "pkg/a.go:6:") || !strings.Contains(msg, "DeleteIt uses os.Remove") {
 		t.Errorf("Error() = %q; want a file:line:col report", msg)
 	}
 }
@@ -255,6 +255,65 @@ func use(c cache, m map[string]int, k string) {
 
 	if got := violations(t, Config{Root: root}); len(got) != 0 {
 		t.Fatalf("violations = %+v; want none", got)
+	}
+}
+
+func TestCheckCatchesPackageLevelFuncLiteral(t *testing.T) {
+	root := t.TempDir()
+	fixture(t, root, "a.go", `package pkg
+
+import "os"
+
+var cleanup = func(path string) error {
+	return os.Remove(path)
+}
+
+var handler = struct{ OnDone func(string) }{
+	OnDone: func(path string) { _ = os.RemoveAll(path) },
+}
+`)
+
+	got := violations(t, Config{Root: root})
+	if len(got) != 2 {
+		t.Fatalf("violations = %+v; want 2", got)
+	}
+	if got[0].Func != "cleanup" || got[0].Call != "os.Remove" {
+		t.Errorf("first violation = %+v", got[0])
+	}
+	if got[1].Func != "handler" || got[1].Call != "os.RemoveAll" {
+		t.Errorf("second violation = %+v", got[1])
+	}
+}
+
+func TestCheckCatchesAliasedDeleteFunction(t *testing.T) {
+	root := t.TempDir()
+	fixture(t, root, "a.go", `package pkg
+
+import "os"
+
+var remove = os.Remove
+
+func f(path string) error { return remove(path) }
+`)
+
+	got := violations(t, Config{Root: root})
+	if len(got) != 1 || got[0].Func != "remove" || got[0].Call != "os.Remove" {
+		t.Fatalf("violations = %+v; want the package-level alias", got)
+	}
+}
+
+func TestCheckCatchesParenthesizedCall(t *testing.T) {
+	root := t.TempDir()
+	fixture(t, root, "a.go", `package pkg
+
+import "os"
+
+func f(path string) error { return (os.Remove)(path) }
+`)
+
+	got := violations(t, Config{Root: root})
+	if len(got) != 1 || got[0].Func != "f" {
+		t.Fatalf("violations = %+v; want one", got)
 	}
 }
 

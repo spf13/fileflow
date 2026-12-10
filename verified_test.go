@@ -246,11 +246,11 @@ func TestRemoveVerifiedMissingPaths(t *testing.T) {
 	src := verifiedFixture(t, dir, "original", data)
 	dst := verifiedFixture(t, dir, "copy", data)
 
-	if err := RemoveVerified(filepath.Join(dir, "absent"), dst); err == nil {
-		t.Fatal("RemoveVerified with a missing source succeeded")
+	if err := RemoveVerified(filepath.Join(dir, "absent"), dst); !errors.Is(err, ErrContentMismatch) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("RemoveVerified with a missing source = %v; want ErrContentMismatch and fs.ErrNotExist", err)
 	}
-	if err := RemoveVerified(src, filepath.Join(dir, "absent")); err == nil {
-		t.Fatal("RemoveVerified with a missing destination succeeded")
+	if err := RemoveVerified(src, filepath.Join(dir, "absent")); !errors.Is(err, ErrContentMismatch) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("RemoveVerified with a missing destination = %v; want ErrContentMismatch and fs.ErrNotExist", err)
 	}
 	assertContents(t, src, data)
 }

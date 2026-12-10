@@ -59,6 +59,12 @@ func VerifyCopy(src, dest string) error {
 	return err
 }
 
+// notProven wraps err so errors.Is(err, ErrContentMismatch) holds while the
+// underlying cause stays reachable.
+func notProven(err error) error {
+	return fmt.Errorf("%w: %w", ErrContentMismatch, err)
+}
+
 func proveCopy(src, dest string) (srcInfo, destInfo os.FileInfo, err error) {
 	srcFile, srcInfo, err := openRegular(src)
 	if err != nil {
@@ -80,7 +86,7 @@ func proveCopy(src, dest string) (srcInfo, destInfo os.FileInfo, err error) {
 	}
 	testHookAfterVerifyStat()
 	if err := compareBytes(srcFile, destFile, srcInfo.Size()); err != nil {
-		return nil, nil, fmt.Errorf("verifying %s against %s: %w", dest, src, err)
+		return nil, nil, notProven(fmt.Errorf("verifying %s against %s: %w", dest, src, err))
 	}
 	if err := requireUnchanged(srcFile, srcInfo); err != nil {
 		return nil, nil, err
@@ -95,19 +101,19 @@ func proveCopy(src, dest string) (srcInfo, destInfo os.FileInfo, err error) {
 func openRegular(path string) (*os.File, os.FileInfo, error) {
 	entry, err := os.Lstat(path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("verifying copy: %w", err)
+		return nil, nil, notProven(fmt.Errorf("verifying copy: %w", err))
 	}
 	if !entry.Mode().IsRegular() {
 		return nil, nil, fmt.Errorf("%w: %s is not a regular file", ErrContentMismatch, path)
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("verifying copy: %w", err)
+		return nil, nil, notProven(fmt.Errorf("verifying copy: %w", err))
 	}
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return nil, nil, fmt.Errorf("verifying copy of %s: %w", path, err)
+		return nil, nil, notProven(fmt.Errorf("verifying copy of %s: %w", path, err))
 	}
 	if !SameSnapshot(entry, info) {
 		_ = f.Close()
@@ -125,7 +131,7 @@ func requireUnchanged(f *os.File, before os.FileInfo) error {
 	}
 	after, err := f.Stat()
 	if err != nil {
-		return fmt.Errorf("verifying copy of %s: %w", f.Name(), err)
+		return notProven(fmt.Errorf("verifying copy of %s: %w", f.Name(), err))
 	}
 	if !SameSnapshot(before, after) {
 		return fmt.Errorf("%w: %s changed during compare", ErrContentMismatch, f.Name())
@@ -173,13 +179,13 @@ func RemoveVerified(src string, dests ...string) error {
 		destInfos[i] = d
 	}
 	testHookBeforeVerifiedRemove()
-	if err := requireSamePath(src, srcInfo); err != nil {
-		return err
-	}
 	for i, dest := range dests {
 		if err := requireSamePath(dest, destInfos[i]); err != nil {
 			return err
 		}
+	}
+	if err := requireSamePath(src, srcInfo); err != nil {
+		return err
 	}
 	if err := os.Remove(src); err != nil {
 		return fmt.Errorf("%w: %w", ErrNotRemoved, err)
@@ -235,6 +241,9 @@ func VerifiedPrefix(src, dest *os.File) (int64, error) {
 // compareBytes reads n bytes from each reader and returns ErrContentMismatch
 // at the first difference. A short read is an error, never a match.
 func compareBytes(a, b io.Reader, n int64) error {
+	if n == 0 {
+		return nil
+	}
 	bufA := make([]byte, verifyChunkSize)
 	bufB := make([]byte, verifyChunkSize)
 	for n > 0 {
