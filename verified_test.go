@@ -1,0 +1,388 @@
+/*
+Copyright © 2024 The FileFlow Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package fileflow
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// verifiedFixture writes data to dir/name and returns its path.
+func verifiedFixture(t *testing.T, dir, name string, data []byte) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// assertGone fails when path still exists.
+func assertGone(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("%s still exists (err %v)", path, err)
+	}
+}
+
+// withVerifiedHooks installs test seams and restores them afterwards.
+func withVerifiedHooks(t *testing.T, afterStat, beforeRemove func()) {
+	t.Helper()
+	testHookAfterVerifyStat = afterStat
+	testHookBeforeVerifiedRemove = beforeRemove
+	if testHookAfterVerifyStat == nil {
+		testHookAfterVerifyStat = func() {}
+	}
+	if testHookBeforeVerifiedRemove == nil {
+		testHookBeforeVerifiedRemove = func() {}
+	}
+	t.Cleanup(func() {
+		testHookAfterVerifyStat = func() {}
+		testHookBeforeVerifiedRemove = func() {}
+	})
+}
+
+func TestRemoveVerified(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("original bytes")
+	src := verifiedFixture(t, dir, "original", data)
+	dst1 := verifiedFixture(t, dir, "copy", data)
+	dst2 := verifiedFixture(t, dir, "backup", data)
+
+	if err := RemoveVerified(src, dst1, dst2); err != nil {
+		t.Fatalf("RemoveVerified: %v", err)
+	}
+	assertGone(t, src)
+	assertContents(t, dst1, data)
+	assertContents(t, dst2, data)
+}
+
+func TestRemoveVerifiedNoDests(t *testing.T) {
+	dir := t.TempDir()
+	src := verifiedFixture(t, dir, "original", []byte("x"))
+
+	err := RemoveVerified(src)
+	if !errors.Is(err, ErrContentMismatch) {
+		t.Fatalf("RemoveVerified with no dests = %v; want ErrContentMismatch", err)
+	}
+	assertContents(t, src, []byte("x"))
+}
+
+func TestRemoveVerifiedSizeMismatch(t *testing.T) {
+	dir := t.TempDir()
+	src := verifiedFixture(t, dir, "original", []byte("longer"))
+	dst := verifiedFixture(t, dir, "copy", []byte("short"))
+
+	if err := RemoveVerified(src, dst); !errors.Is(err, ErrContentMismatch) {
+		t.Fatalf("RemoveVerified = %v; want ErrContentMismatch", err)
+	}
+	assertContents(t, src, []byte("longer"))
+	assertContents(t, dst, []byte("short"))
+}
+
+func TestRemoveVerifiedByteMismatch(t *testing.T) {
+	dir := t.TempDir()
+	src := verifiedFixture(t, dir, "original", []byte("abcdef"))
+	dst := verifiedFixture(t, dir, "copy", []byte("abcdeF"))
+
+	if err := RemoveVerified(src, dst); !errors.Is(err, ErrContentMismatch) {
+		t.Fatalf("RemoveVerified = %v; want ErrContentMismatch", err)
+	}
+	assertContents(t, src, []byte("abcdef"))
+}
+
+func TestRemoveVerifiedEmptyFiles(t *testing.T) {
+	dir := t.TempDir()
+	src := verifiedFixture(t, dir, "original", nil)
+	dst := verifiedFixture(t, dir, "copy", nil)
+
+	if err := RemoveVerified(src, dst); err != nil {
+		t.Fatalf("RemoveVerified of empty files: %v", err)
+	}
+	assertGone(t, src)
+}
+
+func TestRemoveVerifiedSourceDrift(t *testing.T) {
+	dir := t.TempDir()
+	src := verifiedFixture(t, dir, "original", []byte("aaaa"))
+	dst := verifiedFixture(t, dir, "copy", []byte("aaaa"))
+
+	// Rewrite the source after it was proven, with the same size.
+	withVerifiedHooks(t, nil, func() {
+		if err := os.WriteFile(src, []byte("bbbb"), 0644); err != nil {
+			t.Fatalf("mutating source: %v", err)
+		}
+	})
+
+	if err := RemoveVerified(src, dst); !errors.Is(err, ErrContentMismatch) {
+		t.Fatalf("RemoveVerified after source drift = %v; want ErrContentMismatch", err)
+	}
+	assertContents(t, src, []byte("bbbb"))
+}
+
+func TestRemoveVerifiedDestDrift(t *testing.T) {
+	dir := t.TempDir()
+	src := verifiedFixture(t, dir, "original", []byte("aaaa"))
+	dst := verifiedFixture(t, dir, "copy", []byte("aaaa"))
+
+	withVerifiedHooks(t, nil, func() {
+		if err := os.WriteFile(dst, []byte("bbbb"), 0644); err != nil {
+			t.Fatalf("mutating destination: %v", err)
+		}
+	})
+
+	if err := RemoveVerified(src, dst); !errors.Is(err, ErrContentMismatch) {
+		t.Fatalf("RemoveVerified after dest drift = %v; want ErrContentMismatch", err)
+	}
+	assertContents(t, src, []byte("aaaa"))
+}
+
+func TestRemoveVerifiedChangedDuringCompare(t *testing.T) {
+	dir := t.TempDir()
+	src := verifiedFixture(t, dir, "original", []byte("aaaa"))
+	dst := verifiedFixture(t, dir, "copy", []byte("aaaa"))
+
+	// Grow the destination between the size check and the compare.
+	withVerifiedHooks(t, func() {
+		f, err := os.OpenFile(dst, os.O_WRONLY|os.O_APPEND, 0644)
+		if err != nil {
+			t.Fatalf("opening destination: %v", err)
+		}
+		if _, err := f.Write([]byte("bbbb")); err != nil {
+			t.Fatalf("appending: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("closing: %v", err)
+		}
+	}, nil)
+
+	if err := RemoveVerified(src, dst); !errors.Is(err, ErrContentMismatch) {
+		t.Fatalf("RemoveVerified after mid-compare growth = %v; want ErrContentMismatch", err)
+	}
+	assertContents(t, src, []byte("aaaa"))
+}
+
+func TestRemoveVerifiedRefusesSameFile(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("only one copy")
+	src := verifiedFixture(t, dir, "original", data)
+	link := filepath.Join(dir, "hardlink")
+	if err := os.Link(src, link); err != nil {
+		t.Skipf("hard links unsupported: %v", err)
+	}
+
+	if err := RemoveVerified(src, link); !errors.Is(err, ErrContentMismatch) {
+		t.Fatalf("RemoveVerified with a hard link = %v; want ErrContentMismatch", err)
+	}
+	assertContents(t, src, data)
+}
+
+func TestRemoveVerifiedRefusesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("symlinked")
+	src := verifiedFixture(t, dir, "original", data)
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(src, link); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+
+	if err := RemoveVerified(src, link); !errors.Is(err, ErrContentMismatch) {
+		t.Fatalf("RemoveVerified with a symlink = %v; want ErrContentMismatch", err)
+	}
+	assertContents(t, src, data)
+}
+
+func TestRemoveVerifiedRefusesSymlinkSource(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("symlinked source")
+	target := verifiedFixture(t, dir, "target", data)
+	src := filepath.Join(dir, "original")
+	if err := os.Symlink(target, src); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+	dst := verifiedFixture(t, dir, "copy", data)
+
+	if err := RemoveVerified(src, dst); !errors.Is(err, ErrContentMismatch) {
+		t.Fatalf("RemoveVerified with a symlink source = %v; want ErrContentMismatch", err)
+	}
+	assertContents(t, target, data)
+}
+
+func TestRemoveVerifiedRefusesDuplicateDests(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("one destination twice")
+	src := verifiedFixture(t, dir, "original", data)
+	dst := verifiedFixture(t, dir, "copy", data)
+	link := filepath.Join(dir, "copy-link")
+	if err := os.Link(dst, link); err != nil {
+		t.Skipf("hard links unsupported: %v", err)
+	}
+
+	if err := RemoveVerified(src, dst, link); !errors.Is(err, ErrContentMismatch) {
+		t.Fatalf("RemoveVerified with duplicate dests = %v; want ErrContentMismatch", err)
+	}
+	assertContents(t, src, data)
+}
+
+func TestRemoveVerifiedMissingPaths(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("present")
+	src := verifiedFixture(t, dir, "original", data)
+	dst := verifiedFixture(t, dir, "copy", data)
+
+	if err := RemoveVerified(filepath.Join(dir, "absent"), dst); err == nil {
+		t.Fatal("RemoveVerified with a missing source succeeded")
+	}
+	if err := RemoveVerified(src, filepath.Join(dir, "absent")); err == nil {
+		t.Fatal("RemoveVerified with a missing destination succeeded")
+	}
+	assertContents(t, src, data)
+}
+
+func TestRemoveVerifiedRefusesDirectoryDest(t *testing.T) {
+	dir := t.TempDir()
+	src := verifiedFixture(t, dir, "original", []byte("x"))
+	sub := filepath.Join(dir, "sub")
+	if err := os.Mkdir(sub, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := RemoveVerified(src, sub); !errors.Is(err, ErrContentMismatch) {
+		t.Fatalf("RemoveVerified with a directory dest = %v; want ErrContentMismatch", err)
+	}
+	assertContents(t, src, []byte("x"))
+}
+
+func TestRemoveVerifiedReportsRefusedDelete(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("undeletable")
+	src := verifiedFixture(t, dir, "original", data)
+	dst := verifiedFixture(t, t.TempDir(), "copy", data)
+
+	if err := os.Chmod(dir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0755) })
+
+	err := RemoveVerified(src, dst)
+	if err == nil {
+		t.Skip("filesystem allowed deleting from a read-only directory")
+	}
+	if !errors.Is(err, ErrNotRemoved) {
+		t.Fatalf("RemoveVerified = %v; want ErrNotRemoved", err)
+	}
+}
+
+func TestVerifyCopy(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("verified bytes")
+	src := verifiedFixture(t, dir, "src", data)
+	dst := verifiedFixture(t, dir, "dst", data)
+
+	if err := VerifyCopy(src, dst); err != nil {
+		t.Fatalf("VerifyCopy: %v", err)
+	}
+
+	if err := os.WriteFile(dst, []byte("verified byteS"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyCopy(src, dst); !errors.Is(err, ErrContentMismatch) {
+		t.Fatalf("VerifyCopy of different bytes = %v; want ErrContentMismatch", err)
+	}
+}
+
+func TestVerifyCopyRefusesSameFile(t *testing.T) {
+	dir := t.TempDir()
+	src := verifiedFixture(t, dir, "src", []byte("same"))
+	if err := VerifyCopy(src, src); !errors.Is(err, ErrContentMismatch) {
+		t.Fatalf("VerifyCopy of one file twice = %v; want ErrContentMismatch", err)
+	}
+}
+
+func TestVerifyCopyRefusesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("symlink")
+	src := verifiedFixture(t, dir, "src", data)
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(src, link); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+
+	if err := VerifyCopy(src, link); !errors.Is(err, ErrContentMismatch) {
+		t.Fatalf("VerifyCopy through a symlink = %v; want ErrContentMismatch", err)
+	}
+}
+
+func TestVerifiedPrefix(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("0123456789")
+
+	open := func(name string, content []byte) *os.File {
+		t.Helper()
+		f, err := os.Open(verifiedFixture(t, dir, name, content))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		return f
+	}
+
+	src := open("src", data)
+
+	if n, err := VerifiedPrefix(src, open("full", data)); err != nil || n != int64(len(data)) {
+		t.Errorf("full-length prefix = %d, %v; want %d, nil", n, err, len(data))
+	}
+	if n, err := VerifiedPrefix(src, open("partial", data[:4])); err != nil || n != 4 {
+		t.Errorf("partial prefix = %d, %v; want 4, nil", n, err)
+	}
+	if n, err := VerifiedPrefix(src, open("empty", nil)); err != nil || n != 0 {
+		t.Errorf("empty prefix = %d, %v; want 0, nil", n, err)
+	}
+	if _, err := VerifiedPrefix(src, open("wrong", []byte("0123x"))); !errors.Is(err, ErrContentMismatch) {
+		t.Errorf("mismatched prefix = %v; want ErrContentMismatch", err)
+	}
+	if _, err := VerifiedPrefix(src, open("longer", append(append([]byte{}, data...), 'x'))); !errors.Is(err, ErrContentMismatch) {
+		t.Errorf("longer destination = %v; want ErrContentMismatch", err)
+	}
+	if _, err := VerifiedPrefix(src, src); !errors.Is(err, ErrContentMismatch) {
+		t.Errorf("same file = %v; want ErrContentMismatch", err)
+	}
+}
+
+func TestSameSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("snapshot")
+	info, err := os.Stat(verifiedFixture(t, dir, "one", data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !SameSnapshot(info, info) {
+		t.Error("SameSnapshot of one stat = false")
+	}
+
+	// Two distinct files, even with equal content and size, are not one
+	// snapshot.
+	other, err := os.Stat(verifiedFixture(t, dir, "two", data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if SameSnapshot(info, other) {
+		t.Error("SameSnapshot treated two files as one")
+	}
+}

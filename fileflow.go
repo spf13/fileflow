@@ -22,6 +22,10 @@ limitations under the License.
 // the source are deduplicated rather than rewritten. Replace is the explicit
 // opt-in operation for atomically overwriting an exact destination path;
 // ReplaceBytes and ReplaceFunc do the same for content you already hold.
+// RemoveVerified deletes an original only after proving a distinct,
+// byte-identical copy exists and holds still; VerifyCopy, VerifiedPrefix and
+// SameSnapshot expose the same proof, and the deleteguard package helps a
+// repository enforce that no other delete path reaches an original.
 // Unlike the standard library, FileFlow creates missing destination directories
 // by default; set Flow.NoCreateDirs to require existing directories instead.
 package fileflow

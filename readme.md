@@ -14,6 +14,8 @@ The `fileflow` package provides utilities to safely move, copy, rename, and expl
 - **Customizable Naming Strategy**: Flexible naming strategy for handling file conflicts through customizable functions.
 - **Explicit Atomic Replacement**: `Replace` overwrites an exact destination without suffixing, with destination-side staging for cross-filesystem moves.
 - **Safe Content Writes**: `ReplaceBytes` and `ReplaceFunc` write in-memory content to an exact path through a synced, permission-restricted staging file.
+- **Proof-Gated Deletion**: `RemoveVerified` deletes an original only after proving a distinct, byte-identical copy exists and that neither path changed since the proof.
+- **Delete-Path Guard**: the `deleteguard` package parses a repository's sources and fails a test on any delete call outside an explicit allowlist.
 
 ## Safety guarantees
 
@@ -101,6 +103,41 @@ if err != nil {
 }
 journal(r.Path, r.Digest.String())
 ```
+
+### Proof-gated deletion
+Deleting an original is only safe once a copy is known good. `VerifyCopy` proves that one path is a distinct, regular, byte-identical copy of another; `RemoveVerified` turns that proof into a precondition and deletes the original only when every destination passes and no path changed since the proof.
+
+```go
+if err := fileflow.RemoveVerified("/mnt/card/IMG_0001.CR3", "photos/IMG_0001.CR3", "backup/IMG_0001.CR3"); err != nil {
+    // errors.Is(err, fileflow.ErrContentMismatch): not proven; the original is kept.
+    // errors.Is(err, fileflow.ErrNotRemoved): proven, but the filesystem refused.
+    log.Fatal(err)
+}
+```
+
+The proof requires separate files: two names for one file (including a hard link) or a symlink are rejected as copies, and duplicate destinations are rejected. Content is compared in full, and both endpoints are re-stat-ed afterwards; a size or modification-time change during or after the compare fails the proof. Handles are closed before the delete, because Windows cannot remove an open file. On any error the original is untouched.
+
+A same-size rewrite inside the filesystem's timestamp granularity, or two mounts of one share, cannot be detected: proof is only as fine-grained as the filesystem's metadata. `VerifiedPrefix(src, dst *os.File)` returns `dst`'s size after proving that all of `dst` is the start of `src`, the check a resumable partial copy needs; `SameSnapshot(a, b os.FileInfo)` reports whether two stats describe one file at one size and modification time.
+
+### Delete-path guard
+`github.com/spf13/fileflow/deleteguard` is a testing helper for any Go repository: it parses sources with `go/ast` and fails on calls to delete functions outside an explicit allowlist. It is a separate package, so importing `fileflow` never links the Go parser into a binary.
+
+```go
+import "github.com/spf13/fileflow/deleteguard"
+
+func TestDeletesAreProofGated(t *testing.T) {
+    deleteguard.Assert(t, deleteguard.Config{
+        Root: "..",
+        Dirs: []string{"media", "importer"},
+        Allow: deleteguard.Allow{
+            "media/compare.go": {"RemoveVerified": true},
+            "media/util.go":    {"cleanupTemp": true},
+        },
+    })
+}
+```
+
+The guard checks `os.Remove`, `os.RemoveAll` and `syscall.Unlink` by default; `Config.Rules` replaces that set. Call sites are resolved through each file's imports, so aliased imports are caught, while a method named `Remove` on an unrelated value, the `delete` builtin, and `_test.go` files (unless `Config.IncludeTests` is set) are not. A function may opt in with `//deleteguard:allow <reason>` in its doc comment or body, and a package doc comment with that directive covers the whole file. Violations report `file:line:column`, the enclosing function, and the offending call.
 
 ### Replace
 Use `Replace` when updating a canonical file such as `kennyb.toml`, where a conflict-suffixed filename would leave readers using the old content. This is a move: on success the source is consumed and the returned path is exactly `dst`, including when creating the destination for the first time.
@@ -257,6 +294,8 @@ The package exposes sentinel errors for `errors.Is`:
 * `ErrSameFile`: The source and destination refer to the same underlying file, including through different paths.
 * `ErrMaxAttemptsReached`: The incrementing naming strategy exhausted its 100 attempts.
 * `ErrDigestMismatch`: With `Flow.Verify`, the synced copy did not read back with the source's SHA-256 digest. Nothing was published and the source is intact.
+* `ErrContentMismatch`: A destination was not a distinct, regular, unchanged, byte-identical copy, or a path changed while being proven. The original is kept.
+* `ErrNotRemoved`: A source was fully proven, but the filesystem refused to delete it.
 
 It also exposes structured errors for `errors.As`; both unwrap their underlying cause:
 

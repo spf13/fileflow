@@ -1,0 +1,254 @@
+/*
+Copyright © 2024 The FileFlow Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package fileflow
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+)
+
+// ErrContentMismatch reports that a destination is not a distinct, unchanged,
+// byte-identical copy of the source, or that a path changed while being
+// proven. It never means the source is unusable: on any error the source is
+// kept.
+var ErrContentMismatch = errors.New("destination content does not match source")
+
+// ErrNotRemoved reports a source that was fully proven but that the filesystem
+// refused to delete.
+var ErrNotRemoved = errors.New("could not remove original")
+
+// verifyChunkSize is the read size for full-content proofs.
+const verifyChunkSize = 1 << 20
+
+// proveCopyFunc is the proof behind VerifyCopy and RemoveVerified, replaceable
+// so tests can force a failed proof.
+var proveCopyFunc = proveCopy
+
+// Test seams: testHookAfterVerifyStat runs between the size check and the
+// content compare, and testHookBeforeVerifiedRemove runs between the proof and
+// the delete.
+var (
+	testHookAfterVerifyStat      = func() {}
+	testHookBeforeVerifiedRemove = func() {}
+)
+
+// VerifyCopy returns nil only when src and dest are separate regular files,
+// neither a symlink, holding exactly the same bytes, and neither changed while
+// being read. On any error the caller must keep src: a same-size rewrite
+// inside the filesystem's timestamp granularity, or two mounts of one share,
+// cannot be detected here.
+func VerifyCopy(src, dest string) error {
+	_, _, err := proveCopyFunc(src, dest)
+	return err
+}
+
+func proveCopy(src, dest string) (srcInfo, destInfo os.FileInfo, err error) {
+	srcFile, srcInfo, err := openRegular(src)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = srcFile.Close() }()
+	destFile, destInfo, err := openRegular(dest)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = destFile.Close() }()
+
+	// A hard link to the source is not a second copy.
+	if os.SameFile(srcInfo, destInfo) {
+		return nil, nil, fmt.Errorf("%w: %s is the same file as %s", ErrContentMismatch, dest, src)
+	}
+	if srcInfo.Size() != destInfo.Size() {
+		return nil, nil, fmt.Errorf("%w: %s is %d bytes, %s is %d", ErrContentMismatch, src, srcInfo.Size(), dest, destInfo.Size())
+	}
+	testHookAfterVerifyStat()
+	if err := compareBytes(srcFile, destFile, srcInfo.Size()); err != nil {
+		return nil, nil, fmt.Errorf("verifying %s against %s: %w", dest, src, err)
+	}
+	if err := requireUnchanged(srcFile, srcInfo); err != nil {
+		return nil, nil, err
+	}
+	if err := requireUnchanged(destFile, destInfo); err != nil {
+		return nil, nil, err
+	}
+	return srcInfo, destInfo, nil
+}
+
+// openRegular opens path only if the entry itself is a regular file.
+func openRegular(path string) (*os.File, os.FileInfo, error) {
+	entry, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("verifying copy: %w", err)
+	}
+	if !entry.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%w: %s is not a regular file", ErrContentMismatch, path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("verifying copy: %w", err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("verifying copy of %s: %w", path, err)
+	}
+	if !SameSnapshot(entry, info) {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("%w: %s changed while opening", ErrContentMismatch, path)
+	}
+	return f, info, nil
+}
+
+// requireUnchanged proves f ends where the compare stopped and still matches
+// the stat taken before it.
+func requireUnchanged(f *os.File, before os.FileInfo) error {
+	var extra [1]byte
+	if n, err := f.Read(extra[:]); n != 0 || err != io.EOF {
+		return fmt.Errorf("%w: %s changed during compare", ErrContentMismatch, f.Name())
+	}
+	after, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("verifying copy of %s: %w", f.Name(), err)
+	}
+	if !SameSnapshot(before, after) {
+		return fmt.Errorf("%w: %s changed during compare", ErrContentMismatch, f.Name())
+	}
+	return nil
+}
+
+// SameSnapshot reports whether two stats describe one file at one size and
+// modification time. It is the comparison used between a proof and the delete
+// that relies on it.
+func SameSnapshot(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
+// RemoveVerified deletes src only after proving every dest is a distinct,
+// regular, byte-identical copy, then confirming that no path changed since
+// that proof. Handles are closed before the delete because Windows cannot
+// remove an open file. On any error src is kept and the error matches
+// ErrContentMismatch (a failed proof) or ErrNotRemoved (the filesystem refused
+// a proven delete).
+//
+// Use it where deleting the original is only safe once a copy is known good:
+// RemoveVerified turns that premise into a checked precondition instead of a
+// convention.
+func RemoveVerified(src string, dests ...string) error {
+	if len(dests) == 0 {
+		return fmt.Errorf("%w: no copy of %s to verify", ErrContentMismatch, src)
+	}
+	var srcInfo os.FileInfo
+	destInfos := make([]os.FileInfo, len(dests))
+	for i, dest := range dests {
+		s, d, err := proveCopyFunc(src, dest)
+		if err != nil {
+			return err
+		}
+		if srcInfo != nil && !SameSnapshot(srcInfo, s) {
+			return fmt.Errorf("%w: %s changed during verification", ErrContentMismatch, src)
+		}
+		srcInfo = s
+		for _, earlier := range destInfos[:i] {
+			if os.SameFile(earlier, d) {
+				return fmt.Errorf("%w: %s is not a separate copy", ErrContentMismatch, dest)
+			}
+		}
+		destInfos[i] = d
+	}
+	testHookBeforeVerifiedRemove()
+	if err := requireSamePath(src, srcInfo); err != nil {
+		return err
+	}
+	for i, dest := range dests {
+		if err := requireSamePath(dest, destInfos[i]); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(src); err != nil {
+		return fmt.Errorf("%w: %w", ErrNotRemoved, err)
+	}
+	return nil
+}
+
+// requireSamePath proves path still names the file that was verified.
+func requireSamePath(path string, proven os.FileInfo) error {
+	now, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("%w: %s changed after verification: %v", ErrContentMismatch, path, err)
+	}
+	if !now.Mode().IsRegular() || !SameSnapshot(proven, now) {
+		return fmt.Errorf("%w: %s changed after verification", ErrContentMismatch, path)
+	}
+	return nil
+}
+
+// VerifiedPrefix returns dest's size after proving that all of dest is the
+// start of src. It returns ErrContentMismatch when dest holds anything else,
+// when either file is not a regular file, or when both names are one file. It
+// reads by offset, so neither file's position moves. Use it to prove that a
+// partial destination is a resumable prefix rather than unrelated bytes.
+func VerifiedPrefix(src, dest *os.File) (int64, error) {
+	srcInfo, err := src.Stat()
+	if err != nil {
+		return 0, err
+	}
+	destInfo, err := dest.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if !srcInfo.Mode().IsRegular() {
+		return 0, fmt.Errorf("%w: %s is not a regular file", ErrContentMismatch, src.Name())
+	}
+	if !destInfo.Mode().IsRegular() {
+		return 0, fmt.Errorf("%w: %s is not a regular file", ErrContentMismatch, dest.Name())
+	}
+	if os.SameFile(srcInfo, destInfo) {
+		return 0, fmt.Errorf("%w: %s is the same file as %s", ErrContentMismatch, dest.Name(), src.Name())
+	}
+	n := destInfo.Size()
+	if n > srcInfo.Size() {
+		return 0, fmt.Errorf("%w: %s is longer than %s", ErrContentMismatch, dest.Name(), src.Name())
+	}
+	if err := compareBytes(io.NewSectionReader(src, 0, n), io.NewSectionReader(dest, 0, n), n); err != nil {
+		return 0, fmt.Errorf("checking %s against %s: %w", dest.Name(), src.Name(), err)
+	}
+	return n, nil
+}
+
+// compareBytes reads n bytes from each reader and returns ErrContentMismatch
+// at the first difference. A short read is an error, never a match.
+func compareBytes(a, b io.Reader, n int64) error {
+	bufA := make([]byte, verifyChunkSize)
+	bufB := make([]byte, verifyChunkSize)
+	for n > 0 {
+		chunk := min(n, verifyChunkSize)
+		if _, err := io.ReadFull(a, bufA[:chunk]); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(b, bufB[:chunk]); err != nil {
+			return err
+		}
+		if !bytes.Equal(bufA[:chunk], bufB[:chunk]) {
+			return ErrContentMismatch
+		}
+		n -= chunk
+	}
+	return nil
+}
