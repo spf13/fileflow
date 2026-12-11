@@ -41,7 +41,7 @@ func TestDigestString(t *testing.T) {
 	if got, want := d.String(), hex.EncodeToString(sum[:]); got != want {
 		t.Errorf("Digest.String() = %q; want %q", got, want)
 	}
-	var _ [32]byte = [32]byte(d)
+	_ = [32]byte(d)
 }
 
 func TestCopyResultVerify(t *testing.T) {

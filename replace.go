@@ -37,6 +37,9 @@ func (f *Flow) Replace(src, dst string) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", &ErrFailedMovingFile{Err: fs.ErrInvalid, Src: src, Dst: dst}
 	}
+	if !isFilePath(dst) {
+		return "", &ErrFailedMovingFile{Err: fs.ErrInvalid, Src: src, Dst: dst}
+	}
 	if sameFileReplace(src, dst, info) {
 		return "", ErrSameFile
 	}

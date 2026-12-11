@@ -495,3 +495,55 @@ func (r *recordingT) Fatal(args ...any) {
 	r.failed = true
 	r.message = strings.TrimSpace(fmt.Sprint(args...))
 }
+
+func TestCheckAttributesGenericReceiverMethods(t *testing.T) {
+	root := t.TempDir()
+	fixture(t, root, "store.go", `package pkg
+
+import "os"
+
+type Store[T any] struct{}
+
+func (s *Store[T]) Clean(path string) error {
+	return os.Remove(path)
+}
+
+type Pair[K comparable, V any] struct{}
+
+func (p Pair[K, V]) Purge(path string) error {
+	return os.RemoveAll(path)
+}
+`)
+
+	got := violations(t, Config{Root: root})
+	if len(got) != 2 {
+		t.Fatalf("violations = %+v; want 2", got)
+	}
+	if got[0].Func != "Store.Clean" || got[1].Func != "Pair.Purge" {
+		t.Fatalf("generic receiver funcs = %q, %q; want Store.Clean, Pair.Purge", got[0].Func, got[1].Func)
+	}
+
+	// Verify Allow matches the unwrapped receiver.Method name.
+	got = violations(t, Config{
+		Root:  root,
+		Allow: Allow{"store.go": {"Store.Clean": true, "Pair.Purge": true}},
+	})
+	if len(got) != 0 {
+		t.Fatalf("violations after allowing generic receivers = %+v; want none", got)
+	}
+}
+
+func TestCheckDeduplicatesOverlappingDirs(t *testing.T) {
+	root := t.TempDir()
+	fixture(t, root, "sub/a.go", `package sub
+
+import "os"
+
+func f(path string) error { return os.Remove(path) }
+`)
+
+	got := violations(t, Config{Root: root, Dirs: []string{".", "sub"}})
+	if len(got) != 1 {
+		t.Fatalf("violations = %+v; want 1 deduplicated violation", got)
+	}
+}

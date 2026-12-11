@@ -65,7 +65,7 @@ func ReplaceFunc(dst string, perm fs.FileMode, write func(io.Writer) error) erro
 
 // ReplaceFunc writes to dst with the semantics of [ReplaceFunc].
 func (f *Flow) ReplaceFunc(dst string, perm fs.FileMode, write func(io.Writer) error) error {
-	if write == nil {
+	if write == nil || !isFilePath(dst) {
 		return &os.PathError{Op: "replace", Path: dst, Err: fs.ErrInvalid}
 	}
 	if err := f.ensureDir(dst); err != nil {
@@ -83,8 +83,8 @@ func (f *Flow) ReplaceFunc(dst string, perm fs.FileMode, write func(io.Writer) e
 	published := false
 	defer func() {
 		if !published {
-			tmp.Close()
-			os.Remove(tmpName)
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
 		}
 	}()
 

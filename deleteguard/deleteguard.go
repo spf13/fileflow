@@ -20,9 +20,9 @@ limitations under the License.
 // entry points) must sit in a file and function
 // that the caller has explicitly allowed. A use is a call or a bare reference,
 // so aliasing the function (var rm = os.Remove) is caught too, and a
-// package-level function literal is attributed to the variable that holds it. It parses sources with go/ast, so it
-// lives in its own package: importing fileflow alone never links the Go
-// parser into a binary.
+// package-level function literal is attributed to the variable that holds it.
+// It parses sources with go/ast, so it lives in its own package: importing
+// fileflow alone never links the Go parser into a binary.
 //
 // Wire it into a unit test so a new delete path fails the build instead of
 // silently acquiring the power to destroy an original:
@@ -55,6 +55,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -162,14 +163,15 @@ func Check(cfg Config) error {
 	}
 
 	var found Violations
+	seen := map[string]bool{}
 	for _, dir := range dirs {
 		start := filepath.Join(root, dir)
-		err := filepath.WalkDir(start, func(path string, entry fs.DirEntry, err error) error {
+		err := filepath.WalkDir(start, func(filePath string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
 			if entry.IsDir() {
-				if path != start && skipDir(entry.Name()) {
+				if filePath != start && skipDir(entry.Name()) {
 					return filepath.SkipDir
 				}
 				return nil
@@ -181,11 +183,16 @@ func Check(cfg Config) error {
 			if !cfg.IncludeTests && strings.HasSuffix(name, "_test.go") {
 				return nil
 			}
-			rel, err := filepath.Rel(root, path)
+			rel, err := filepath.Rel(root, filePath)
 			if err != nil {
 				return err
 			}
-			items, err := checkFile(path, filepath.ToSlash(rel), rules, cfg.Allow)
+			slashRel := filepath.ToSlash(rel)
+			if seen[slashRel] {
+				return nil
+			}
+			seen[slashRel] = true
+			items, err := checkFile(filePath, slashRel, rules, cfg.Allow)
 			if err != nil {
 				return err
 			}
@@ -244,9 +251,9 @@ type scanner struct {
 	found      []Violation
 }
 
-func checkFile(path, rel string, rules []Rule, allow Allow) ([]Violation, error) {
+func checkFile(filePath, rel string, rules []Rule, allow Allow) ([]Violation, error) {
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
+	file, err := parser.ParseFile(fset, filePath, nil, parser.ParseComments)
 	if err != nil {
 		return nil, err
 	}
@@ -263,7 +270,7 @@ func checkFile(path, rel string, rules []Rule, allow Allow) ([]Violation, error)
 	// imports so unqualified references can be attributed.
 	for _, spec := range file.Imports {
 		importPath := strings.Trim(spec.Path.Value, `"`)
-		local := filepath.Base(importPath)
+		local := path.Base(importPath)
 		if spec.Name != nil {
 			local = spec.Name.Name
 		}
@@ -382,15 +389,29 @@ func funcName(fn *ast.FuncDecl) string {
 	if fn.Recv == nil || len(fn.Recv.List) == 0 {
 		return fn.Name.Name
 	}
-	switch typ := fn.Recv.List[0].Type.(type) {
-	case *ast.StarExpr:
-		if ident, ok := typ.X.(*ast.Ident); ok {
-			return ident.Name + "." + fn.Name.Name
-		}
-	case *ast.Ident:
-		return typ.Name + "." + fn.Name.Name
+	if recv := recvTypeName(fn.Recv.List[0].Type); recv != "" {
+		return recv + "." + fn.Name.Name
 	}
 	return fn.Name.Name
+}
+
+// recvTypeName unwraps pointer and generic type-argument wrappers (*Store[T],
+// Store[K, V]) to extract the receiver type's base identifier.
+func recvTypeName(expr ast.Expr) string {
+	for {
+		switch t := expr.(type) {
+		case *ast.StarExpr:
+			expr = t.X
+		case *ast.IndexExpr:
+			expr = t.X
+		case *ast.IndexListExpr:
+			expr = t.X
+		case *ast.Ident:
+			return t.Name
+		default:
+			return ""
+		}
+	}
 }
 
 // hasMarker reports whether the group carries the allow directive. It reads

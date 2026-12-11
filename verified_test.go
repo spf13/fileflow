@@ -18,6 +18,7 @@ package fileflow
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -384,5 +385,90 @@ func TestSameSnapshot(t *testing.T) {
 	}
 	if SameSnapshot(info, other) {
 		t.Error("SameSnapshot treated two files as one")
+	}
+	if SameSnapshot(nil, info) || SameSnapshot(info, nil) || SameSnapshot(nil, nil) {
+		t.Error("SameSnapshot with nil argument returned true")
+	}
+}
+
+func TestRemoveVerifiedPostProofRemovalPreservesCause(t *testing.T) {
+	dir := t.TempDir()
+	src := verifiedFixture(t, dir, "original", []byte("aaaa"))
+	dst := verifiedFixture(t, dir, "copy", []byte("aaaa"))
+
+	withVerifiedHooks(t, nil, func() {
+		if err := os.Remove(dst); err != nil {
+			t.Fatalf("removing destination: %v", err)
+		}
+	})
+
+	err := RemoveVerified(src, dst)
+	if !errors.Is(err, ErrContentMismatch) || !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("RemoveVerified after post-proof removal = %v; want ErrContentMismatch wrapping fs.ErrNotExist", err)
+	}
+	assertContents(t, src, []byte("aaaa"))
+}
+
+func TestVerifiedPrefixEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := verifiedFixture(t, dir, "src", []byte("0123456789"))
+	dstPath := verifiedFixture(t, dir, "dst", []byte("0123"))
+
+	src, err := os.Open(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = src.Close() }()
+
+	if _, err := VerifiedPrefix(nil, src); !errors.Is(err, ErrContentMismatch) || !errors.Is(err, fs.ErrInvalid) {
+		t.Errorf("VerifiedPrefix(nil, src) = %v; want ErrContentMismatch wrapping fs.ErrInvalid", err)
+	}
+	if _, err := VerifiedPrefix(src, nil); !errors.Is(err, ErrContentMismatch) || !errors.Is(err, fs.ErrInvalid) {
+		t.Errorf("VerifiedPrefix(src, nil) = %v; want ErrContentMismatch wrapping fs.ErrInvalid", err)
+	}
+
+	// Closed file returns ErrContentMismatch wrapping os.ErrClosed.
+	closedFile, err := os.Open(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = closedFile.Close()
+	if _, err := VerifiedPrefix(src, closedFile); !errors.Is(err, ErrContentMismatch) || !errors.Is(err, os.ErrClosed) {
+		t.Errorf("VerifiedPrefix(src, closed) = %v; want ErrContentMismatch wrapping os.ErrClosed", err)
+	}
+
+	// Non-regular directory file handle is rejected with ErrContentMismatch.
+	dirHandle, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dirHandle.Close() }()
+	if _, err := VerifiedPrefix(src, dirHandle); !errors.Is(err, ErrContentMismatch) {
+		t.Errorf("VerifiedPrefix(src, dir) = %v; want ErrContentMismatch", err)
+	}
+
+	// VerifiedPrefix reads by offset and must not disturb either file's cursor.
+	dst, err := os.Open(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dst.Close() }()
+	if _, err := src.Seek(3, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dst.Seek(2, 0); err != nil {
+		t.Fatal(err)
+	}
+	n, err := VerifiedPrefix(src, dst)
+	if err != nil || n != 4 {
+		t.Fatalf("VerifiedPrefix = %d, %v; want 4, nil", n, err)
+	}
+	srcOff, err := src.Seek(0, 1)
+	if err != nil || srcOff != 3 {
+		t.Errorf("src cursor moved to %d (err %v); want 3", srcOff, err)
+	}
+	dstOff, err := dst.Seek(0, 1)
+	if err != nil || dstOff != 2 {
+		t.Errorf("dst cursor moved to %d (err %v); want 2", dstOff, err)
 	}
 }

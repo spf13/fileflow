@@ -21,7 +21,7 @@ func TestReplaceCanonicalPath(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			src := filepath.Join(dir, "staged.toml")
-			dst := filepath.Join(dir, "kennyb.toml")
+			dst := filepath.Join(dir, "config.toml")
 			writeReplacementFixture(t, src, "new deck")
 			if existing {
 				writeReplacementFixture(t, dst, "old deck")
@@ -38,7 +38,7 @@ func TestReplaceCanonicalPath(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(entries) != 1 || entries[0].Name() != "kennyb.toml" {
+			if len(entries) != 1 || entries[0].Name() != "config.toml" {
 				t.Fatalf("unexpected files after replace: %v", entries)
 			}
 		})
@@ -239,4 +239,22 @@ func assertReplacementContents(t *testing.T, path, want string) {
 	if string(got) != want {
 		t.Fatalf("%s contains %q, want %q", path, got, want)
 	}
+}
+
+func TestReplaceRejectsDirectoryShapedDst(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "stage")
+	writeReplacementFixture(t, src, "new deck")
+
+	subDir := filepath.Join(dir, "should-not-create")
+	for _, dst := range []string{"", ".", "..", subDir + string(os.PathSeparator)} {
+		final, err := Replace(src, dst)
+		if final != "" || !errors.Is(err, fs.ErrInvalid) {
+			t.Errorf("Replace(src, %q) = %q, %v; want empty path and fs.ErrInvalid", dst, final, err)
+		}
+	}
+	if _, err := os.Stat(subDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("directory created for directory-shaped dst: %v", err)
+	}
+	assertReplacementContents(t, src, "new deck")
 }

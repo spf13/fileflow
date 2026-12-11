@@ -34,7 +34,7 @@ func TestReplaceBytesWritesNewAndExisting(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			dst := filepath.Join(dir, "kennyb.toml")
+			dst := filepath.Join(dir, "config.toml")
 			if existing {
 				writeReplacementFixture(t, dst, "old deck")
 			}
@@ -46,7 +46,7 @@ func TestReplaceBytesWritesNewAndExisting(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(entries) != 1 || entries[0].Name() != "kennyb.toml" {
+			if len(entries) != 1 || entries[0].Name() != "config.toml" {
 				t.Fatalf("unexpected files after replace: %v", entries)
 			}
 		})
@@ -352,5 +352,39 @@ func TestReplaceBytesLargePayload(t *testing.T) {
 	}
 	if !bytes.Equal(got, data) {
 		t.Fatalf("content mismatch: got %d bytes, want %d", len(got), len(data))
+	}
+}
+
+func TestReplaceBytesRejectsDirectoryShapedDst(t *testing.T) {
+	dir := t.TempDir()
+	subDir := filepath.Join(dir, "should-not-create")
+	for _, dst := range []string{"", ".", "..", subDir + string(os.PathSeparator)} {
+		err := ReplaceBytes(dst, []byte("data"), 0600)
+		if !errors.Is(err, fs.ErrInvalid) {
+			t.Errorf("ReplaceBytes(%q) = %v; want fs.ErrInvalid", dst, err)
+		}
+	}
+	if _, err := os.Stat(subDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("directory created for directory-shaped dst: %v", err)
+	}
+	assertNoStagingFiles(t, dir)
+}
+
+func TestReplaceBytesEmptyPayloadAndDirMode(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "nested", "empty.cfg")
+	flow := Flow{DirMode: 0700}
+	if err := flow.ReplaceBytes(dst, nil, 0600); err != nil {
+		t.Fatalf("ReplaceBytes(nil): %v", err)
+	}
+	assertReplacementContents(t, dst, "")
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(filepath.Dir(dst))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != 0700 {
+			t.Fatalf("created dir mode = %o; want 0700", got)
+		}
 	}
 }

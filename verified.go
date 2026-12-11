@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 )
 
@@ -143,6 +144,9 @@ func requireUnchanged(f *os.File, before os.FileInfo) error {
 // modification time. It is the comparison used between a proof and the delete
 // that relies on it.
 func SameSnapshot(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return false
+	}
 	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
@@ -197,7 +201,7 @@ func RemoveVerified(src string, dests ...string) error {
 func requireSamePath(path string, proven os.FileInfo) error {
 	now, err := os.Lstat(path)
 	if err != nil {
-		return fmt.Errorf("%w: %s changed after verification: %v", ErrContentMismatch, path, err)
+		return fmt.Errorf("%w: %s changed after verification: %w", ErrContentMismatch, path, err)
 	}
 	if !now.Mode().IsRegular() || !SameSnapshot(proven, now) {
 		return fmt.Errorf("%w: %s changed after verification", ErrContentMismatch, path)
@@ -211,13 +215,16 @@ func requireSamePath(path string, proven os.FileInfo) error {
 // reads by offset, so neither file's position moves. Use it to prove that a
 // partial destination is a resumable prefix rather than unrelated bytes.
 func VerifiedPrefix(src, dest *os.File) (int64, error) {
+	if src == nil || dest == nil {
+		return 0, notProven(fs.ErrInvalid)
+	}
 	srcInfo, err := src.Stat()
 	if err != nil {
-		return 0, err
+		return 0, notProven(err)
 	}
 	destInfo, err := dest.Stat()
 	if err != nil {
-		return 0, err
+		return 0, notProven(err)
 	}
 	if !srcInfo.Mode().IsRegular() {
 		return 0, fmt.Errorf("%w: %s is not a regular file", ErrContentMismatch, src.Name())
