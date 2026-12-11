@@ -233,7 +233,7 @@ func VerifiedPrefix(src, dest *os.File) (int64, error) {
 		return 0, fmt.Errorf("%w: %s is longer than %s", ErrContentMismatch, dest.Name(), src.Name())
 	}
 	if err := compareBytes(io.NewSectionReader(src, 0, n), io.NewSectionReader(dest, 0, n), n); err != nil {
-		return 0, fmt.Errorf("checking %s against %s: %w", dest.Name(), src.Name(), err)
+		return 0, notProven(fmt.Errorf("checking %s against %s: %w", dest.Name(), src.Name(), err))
 	}
 	return n, nil
 }

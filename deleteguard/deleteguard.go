@@ -16,7 +16,8 @@ limitations under the License.
 
 // Package deleteguard structurally enforces that file deletion in a Go
 // repository is deliberate: every use of a delete function (by default
-// os.Remove, os.RemoveAll and syscall.Unlink) must sit in a file and function
+// os.Remove, os.RemoveAll, syscall.Unlink and the golang.org/x/sys delete
+// entry points) must sit in a file and function
 // that the caller has explicitly allowed. A use is a call or a bare reference,
 // so aliasing the function (var rm = os.Remove) is caught too, and a
 // package-level function literal is attributed to the variable that holds it. It parses sources with go/ast, so it
@@ -80,6 +81,10 @@ func DefaultRules() []Rule {
 		{ImportPath: "os", Func: "Remove"},
 		{ImportPath: "os", Func: "RemoveAll"},
 		{ImportPath: "syscall", Func: "Unlink"},
+		{ImportPath: "golang.org/x/sys/unix", Func: "Unlink"},
+		{ImportPath: "golang.org/x/sys/unix", Func: "Unlinkat"},
+		{ImportPath: "golang.org/x/sys/windows", Func: "DeleteFile"},
+		{ImportPath: "golang.org/x/sys/windows", Func: "RemoveDirectory"},
 	}
 }
 

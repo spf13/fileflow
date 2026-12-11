@@ -135,6 +135,23 @@ func f(path string) error {
 	}
 }
 
+func TestCheckCatchesXSysUnlinkByDefault(t *testing.T) {
+	root := t.TempDir()
+	fixture(t, root, "a.go", `package pkg
+
+import "golang.org/x/sys/unix"
+
+func f(path string) error {
+	return unix.Unlink(path)
+}
+`)
+
+	got := violations(t, Config{Root: root})
+	if len(got) != 1 || got[0].Call != "golang.org/x/sys/unix.Unlink" {
+		t.Fatalf("violations = %+v; want one unix.Unlink under the default rules", got)
+	}
+}
+
 func TestCheckHonoursAllowList(t *testing.T) {
 	root := t.TempDir()
 	fixture(t, root, "pkg/a.go", `package pkg
