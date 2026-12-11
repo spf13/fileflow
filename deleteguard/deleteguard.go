@@ -311,7 +311,20 @@ func checkFile(path, rel string, rules []Rule, allow Allow) ([]Violation, error)
 func (s *scanner) scan(node ast.Node, owner string, extraAllow bool) {
 	permitted := s.fileAllow || extraAllow || s.allow(owner) ||
 		hasMarkerInRange(s.file, node.Pos(), node.End())
+	// A selector's field name (x.Remove) is a property access, not an
+	// unqualified dot-import reference; remember each Sel so the Ident
+	// branch does not mistake a method name for a delete.
+	selPos := map[token.Pos]bool{}
 	ast.Inspect(node, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok {
+			selPos[sel.Sel.Pos()] = true
+		}
+		return true
+	})
+	ast.Inspect(node, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && selPos[id.Pos()] {
+			return true
+		}
 		rule, ok := s.match(n)
 		if !ok {
 			return true

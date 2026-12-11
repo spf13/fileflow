@@ -317,6 +317,26 @@ func f(path string) error { return (os.Remove)(path) }
 	}
 }
 
+func TestCheckIgnoresMethodsUnderDotImport(t *testing.T) {
+	root := t.TempDir()
+	fixture(t, root, "a.go", `package pkg
+
+import . "os"
+
+type cache struct{}
+
+func (cache) Remove(string) {}
+
+func use(c cache, k string) {
+	c.Remove(k)
+}
+`)
+
+	if got := violations(t, Config{Root: root}); len(got) != 0 {
+		t.Fatalf("violations = %+v; want none", got)
+	}
+}
+
 func TestCheckSkipsTestFilesByDefault(t *testing.T) {
 	root := t.TempDir()
 	fixture(t, root, "a_test.go", `package pkg
