@@ -49,14 +49,7 @@ func tryAcquirePlatform(path string, _ fs.FileMode) (lockHandle, bool, error) {
 	)
 	h, err := windows.CreateFile(p, access, share, nil, windows.OPEN_ALWAYS, flags, 0)
 	if err != nil {
-		if info, lerr := os.Lstat(path); lerr == nil && info.IsDir() {
-			return lockHandle{}, false, &os.PathError{
-				Op:   "lock",
-				Path: path,
-				Err:  fmt.Errorf("not a regular file: %w", fs.ErrInvalid),
-			}
-		}
-		return lockHandle{}, false, &os.PathError{Op: "lock", Path: path, Err: err}
+		return lockHandle{}, false, classifyCreateError(path, err)
 	}
 
 	if fileType, err := windows.GetFileType(h); err != nil || fileType != windows.FILE_TYPE_DISK {
@@ -122,4 +115,27 @@ func (h *lockHandle) unlock(path string) error {
 		return &os.PathError{Op: "unlock", Path: path, Err: err}
 	}
 	return nil
+}
+
+// classifyCreateError maps CreateFile failures on symlinks and other
+// non-regular entries to fs.ErrInvalid so callers get consistent classification
+// even when write-opening a reparse point fails before handle inspection.
+func classifyCreateError(path string, err error) error {
+	if info, lerr := os.Lstat(path); lerr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return &os.PathError{
+				Op:   "lock",
+				Path: path,
+				Err:  fmt.Errorf("symlink not allowed: %w", fs.ErrInvalid),
+			}
+		}
+		if !info.Mode().IsRegular() {
+			return &os.PathError{
+				Op:   "lock",
+				Path: path,
+				Err:  fmt.Errorf("not a regular file: %w", fs.ErrInvalid),
+			}
+		}
+	}
+	return &os.PathError{Op: "lock", Path: path, Err: err}
 }
