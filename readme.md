@@ -16,6 +16,7 @@ The `fileflow` package provides utilities to safely move, copy, rename, and expl
 - **Safe Content Writes**: `ReplaceBytes` and `ReplaceFunc` write in-memory content to an exact path through a synced, permission-restricted staging file.
 - **Proof-Gated Deletion**: `RemoveVerified` deletes an original only after proving a distinct, byte-identical copy exists and that neither path changed since the proof.
 - **Delete-Path Guard**: the `deleteguard` package parses a repository's sources and fails a test on any delete call outside an explicit allowlist.
+- **Unlink-Safe File Locking**: the `lock` package provides cross-process advisory file locking (`flock` on Unix, `LockFileEx` on Windows) that never unlinks the lockfile on unlock.
 
 ## Safety guarantees
 
@@ -139,20 +140,41 @@ func TestDeletesAreProofGated(t *testing.T) {
 
 The guard checks `os.Remove`, `os.RemoveAll`, `syscall.Unlink` and the `golang.org/x/sys` delete entry points (`unix.Unlink`, `unix.Unlinkat`, `windows.DeleteFile`, `windows.RemoveDirectory`) by default; `Config.Rules` replaces that set. References are resolved through each file's imports, so aliased imports and aliased functions (`var rm = os.Remove`) are caught, and a package-level function literal is attributed to the variable that holds it. A method named `Remove` on an unrelated value, the `delete` builtin, and `_test.go` files (unless `Config.IncludeTests` is set) are not. A function may opt in with `//deleteguard:allow <reason>` in its doc comment or body, and a package doc comment with that directive covers the whole file. Violations report `file:line:column`, the enclosing function, and the offending reference.
 
+### Unlink-safe file locking
+`github.com/spf13/fileflow/lock` provides cross-process (and in-process) exclusive advisory file locking using `flock(2)` on Unix and `LockFileEx` on Windows.
+
+```go
+import "github.com/spf13/fileflow/lock"
+
+l, err := lock.Acquire(ctx, "/var/run/myapp/sync.lock")
+if err != nil {
+    log.Fatal(err)
+}
+defer func() { _ = l.Unlock() }()
+```
+
+Lockfiles are intentionally **never unlinked** on `Unlock`. On POSIX systems, removing a lockfile while another process waits on `flock` creates a mutual-exclusion race: the waiting process acquires the lock on the unlinked inode while a new process creates and locks a second inode at the same path. Leaving the zero-byte sentinel file in place ensures every contender locks the same inode across lock/unlock cycles. On Unix, each acquisition also checks that the locked descriptor still matches the live inode at the path and retries if an external actor unlinked or replaced it.
+
+- `Acquire(ctx, path, opts...)` retries with bounded jittered backoff until acquired, a permanent error occurs, or `ctx` is done (zero leaked goroutines).
+- `TryAcquire(path, opts...)` attempts once without blocking and returns an error matching `lock.ErrLocked` when held.
+- `Unlock()` is idempotent, safe for concurrent callers, and guarantees the OS lock is released before returning.
+- Symlinks, directories, FIFOs, and other non-regular files are rejected with an error matching `fs.ErrInvalid`; handles are marked close-on-exec (and non-inheritable on Windows) so child processes never inherit held locks.
+- Options: `WithFileMode` (default `0600`, ignored on Windows), `WithDirMode` (default `0755`), `WithNoCreateDirs`, and `WithBackoff(initial, max)`.
+
 ### Replace
-Use `Replace` when updating a canonical file such as `kennyb.toml`, where a conflict-suffixed filename would leave readers using the old content. This is a move: on success the source is consumed and the returned path is exactly `dst`, including when creating the destination for the first time.
+Use `Replace` when updating a canonical file such as `config.toml`, where a conflict-suffixed filename would leave readers using the old content. This is a move: on success the source is consumed and the returned path is exactly `dst`, including when creating the destination for the first time.
 
 ```go
 // Write, sync, and close stagedPath before publishing it.
 flow := fileflow.Flow{NoCreateDirs: true}
-finalPath, err := flow.Replace(stagedPath, "kennyb.toml")
+finalPath, err := flow.Replace(stagedPath, "config.toml")
 if err != nil {
     log.Fatal(err)
 }
 fmt.Println("Published:", finalPath)
 ```
 
-`Flow.Replace` respects `DirMode` and `NoCreateDirs`; `FindAvailableName` is ignored. The source must be a regular file: symlinks and other non-regular sources return an error matching `fs.ErrInvalid`. A destination symlink is replaced, not followed. Paths identifying the same file return `ErrSameFile`, leaving it untouched.
+`Flow.Replace` respects `DirMode` and `NoCreateDirs`; `FindAvailableName` is ignored. The source must be a regular file and the destination must not be directory-shaped (empty, trailing separator, `.` or `..`); invalid sources or destinations return an error matching `fs.ErrInvalid`. A destination symlink is replaced, not followed. Paths identifying the same file return `ErrSameFile`, leaving it untouched.
 
 Before publication, failure preserves the existing destination and source and cleans up destination-side staging. If a cross-filesystem publication succeeds but source removal fails, the returned path is `dst` together with `*ErrFailedRemovingOriginal`; the new destination is already committed.
 
@@ -160,11 +182,11 @@ Before publication, failure preserves the existing destination and source and cl
 `ReplaceBytes` and `ReplaceFunc` are the content-writing forms of `Replace`: they publish new bytes at exactly `dst` without a staged source file. `ReplaceFunc` streams the content through your writer instead of holding it in memory.
 
 ```go
-if err := fileflow.ReplaceBytes("kennyb.toml", cfg, 0640); err != nil {
+if err := fileflow.ReplaceBytes("config.toml", cfg, 0640); err != nil {
     log.Fatal(err)
 }
 
-err := flow.ReplaceFunc("kennyb.toml", 0640, func(w io.Writer) error {
+err := flow.ReplaceFunc("config.toml", 0640, func(w io.Writer) error {
     _, err := io.Copy(w, reader)
     return err
 })
