@@ -1,35 +1,89 @@
-![fileflow](https://github.com/user-attachments/assets/1b9c44b9-7433-45d2-9096-68e0374fcf1b)
+<p align="center">
+  <a href="https://fileflow.spf13.com">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset=".github/fileflow-logo-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset=".github/fileflow-logo-light.svg">
+      <img src=".github/fileflow-logo-dark.svg" alt="FileFlow" width="260" height="56">
+    </picture>
+  </a>
+</p>
 
+<p align="center">Atomic, no-overwrite file moves, copies, and replacements that never silently lose data.</p>
 
-# FileFlow Package
+<p align="center">
+  <a href="https://fileflow.spf13.com">Website</a> ·
+  <a href="https://fileflow.spf13.com/docs/">Docs</a> ·
+  <a href="https://pkg.go.dev/github.com/spf13/fileflow">Go Reference</a> ·
+  <a href="https://github.com/sponsors/spf13">Sponsor</a>
+</p>
 
-The `fileflow` package provides utilities to safely move, copy, rename, and explicitly replace files, including across drives/filesystems. `Move`, `Copy`, and `Rename` preserve non-identical destinations; `Replace` deliberately publishes new content at the exact requested path.
+<p align="center">
+  <a href="https://github.com/spf13/fileflow/actions/workflows/test.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/spf13/fileflow/test.yml?branch=main&amp;style=flat-square&amp;label=CI"></a>
+  <a href="https://pkg.go.dev/github.com/spf13/fileflow"><img alt="Go Reference" src="https://img.shields.io/badge/Go%20Reference-pkg.go.dev-00ADD8?style=flat-square"></a>
+  <img alt="Go Version" src="https://img.shields.io/github/go-mod/go-version/spf13/fileflow?style=flat-square">
+  <img alt="License" src="https://img.shields.io/github/license/spf13/fileflow?style=flat-square">
+</p>
+
+## Quickstart
+
+```sh
+go get github.com/spf13/fileflow
+```
+
+```go
+package main
+
+import (
+	"log"
+
+	"github.com/spf13/fileflow"
+)
+
+func main() {
+	moved, err := fileflow.Move("IMG_0001.CR2", "photos/IMG_0001.CR2") // a different file at dst becomes IMG_0001-1.CR2
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := fileflow.ReplaceBytes("photos/index.json", []byte(moved+"\n"), 0o644); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+`Move` returns the final path after any conflict resolution; `ReplaceBytes` publishes bytes at exactly `dst` through a synced staging file. Import it as `github.com/spf13/fileflow`.
 
 ## Features
 
-- **Safe File Move**: Moves files between paths, with support for cross-filesystem transfers.
-- **Unique Destination Naming**: If the destination file already exists, appends incrementing suffixes (`-1`, `-2`, etc.) to avoid overwriting non-identical files.
-- **Identical File Check**: Compares files to determine if they are identical, preventing unnecessary overwrites.
-- **Path Creation**: Automatically creates directories for destination paths if they don't exist.
-- **Customizable Naming Strategy**: Flexible naming strategy for handling file conflicts through customizable functions.
-- **Explicit Atomic Replacement**: `Replace` overwrites an exact destination without suffixing, with destination-side staging for cross-filesystem moves.
-- **Safe Content Writes**: `ReplaceBytes` and `ReplaceFunc` write in-memory content to an exact path through a synced, permission-restricted staging file.
-- **Proof-Gated Deletion**: `RemoveVerified` deletes an original only after proving a distinct, byte-identical copy exists and that neither path changed since the proof.
-- **Delete-Path Guard**: the `deleteguard` package parses a repository's sources and fails a test on any delete call outside an explicit allowlist.
-- **Unlink-Safe File Locking**: the `lock` package provides cross-process advisory file locking (`flock` on Unix, `LockFileEx` on Windows) that never unlinks the lockfile on unlock.
+| Capability | Guarantee |
+| --- | --- |
+| `Move`, `Copy`, `Rename` | Never overwrite a non-identical file; a conflict gets `-1`, `-2`, … from the naming strategy |
+| Identical-file dedup | A byte-identical destination is detected, so no redundant copy is written |
+| Destination paths | Missing parent directories are created (`DirMode`, default `0755`); any existing entry counts as occupied |
+| `Replace` | Publishes at exactly `dst` by rename, staging a synced copy in the destination directory across filesystems |
+| `ReplaceBytes`, `ReplaceFunc` | Write or stream content through a `0600` staging file, chmod-ed to `perm` before the rename |
+| `RemoveVerified` | Deletes an original only after proving a distinct, byte-identical copy exists and neither path changed since |
+| `Flow.Verify` | SHA-256 verification of the synced copy before anything is published |
+| Custom naming | `FindAvailableNameInc` (default), `Cont`, `Auto`, `TS`, or your own `func(string) (string, error)` |
+| `deleteguard` | Parses a repository with `go/ast` and fails a test on any delete call outside an explicit allowlist |
+| `lock` | Cross-process advisory locks (`flock`, `LockFileEx`) whose lockfile is never unlinked on unlock |
+
+### OS primitives behind the no-overwrite guarantee
+
+| Platform | Primitive | Behavior |
+| --- | --- | --- |
+| Linux | `renameat2` + `RENAME_NOREPLACE` | Atomic create-or-fail rename |
+| macOS | `renamex_np` + `RENAME_EXCL` | Atomic create-or-fail rename |
+| Windows | `MoveFileEx` without `MOVEFILE_REPLACE_EXISTING` | Atomic create-or-fail rename |
+| Other Unix | `link` + `remove` | No-replace publish where the atomic call is unavailable |
+| FAT, SMB, FUSE | none | Fails with the link error, or a plain rename when `Flow.AllowOverwriteFallback` is set (best-effort) |
+
+A file created by a concurrent process between conflict resolution and the rename is still safe: FileFlow detects the collision, resolves a new name, and retries.
 
 ## Safety guarantees
 
 `Move`, `Copy`, and `Rename` never overwrite a non-identical file. Renames use no-replace primitives (`renameat2` with `RENAME_NOREPLACE` on Linux, `renamex_np` with `RENAME_EXCL` on macOS, `MoveFileEx` without `MOVEFILE_REPLACE_EXISTING` on Windows, link+remove on other Unix systems or where the atomic call is unsupported), so even a file created by a concurrent process between conflict resolution and the rename is safe: FileFlow detects the collision, resolves a new name, and retries. Where neither an atomic no-replace rename nor a hard link is possible (e.g. FAT on a system without `renameat2`), the rename fails with the link error unless `Flow.AllowOverwriteFallback` is set, in which case it falls back to a plain rename and the no-overwrite guarantee is best-effort. Copies are written to a temporary file in the destination directory, synced, set to the source file's mode and (by default, best-effort) its modification and access times, and renamed into place with the same no-replace primitive, so a failed copy does not leave a partial or truncated destination. When the destination is identical to the source, FileFlow deduplicates the operation instead of writing another copy. Any existing entry counts as an occupied name: a directory, a symlink (never followed), or a special file at the destination is a conflict resolved by `FindAvailableName`, like a file with different content, so a directory named `photos` yields `photos-1`. FileFlow never moves a file *into* a directory; pass the full destination file path. A destination that ends in a path separator or whose last element is `.` or `..` is rejected with an `*ErrFailedMovingFile` matching `fs.ErrInvalid`. On network and FUSE filesystems the server may not enforce `RENAME_NOREPLACE` atomically, so the no-overwrite guarantee there is best-effort.
 
 `Replace` is the explicit exception: it intentionally overwrites the exact destination, without conflict naming or a delete-then-move window. On the same filesystem it publishes by rename; across filesystems it first copies and syncs a temporary file in the destination directory, publishes that file, and then removes the source. The destination receives the source file's permissions. Atomic visibility requires filesystem rename support; this is not a promise of power-loss durability. Sync and close your staged source before calling `Replace` when durability matters. On Windows, open-file sharing rules can reject a replacement; the error is returned rather than deleting the old destination.
-
-## Installation
-Simply include the package in your Go project:
-
-```go
-import "github.com/spf13/fileflow"
-```
 
 ## Usage
 ### Move
@@ -354,5 +408,24 @@ func main() {
 }
 ```
 
+## Works together · spf13 Go ecosystem
+
+| Project | What it gives you |
+| --- | --- |
+| [Cobra](https://cobra.dev) | CLI framework: commands, flags, and shell completions |
+| [Viper](https://viper.spf13.com) | Configuration from files, environment, flags, and remote stores |
+| [pflag](https://pflag.spf13.com) | POSIX/GNU-style `--long` and `-s` flags, a drop-in `flag` replacement |
+| [Afero](https://afero.spf13.com) | Filesystem abstraction that makes file code testable |
+| [FileFlow](https://fileflow.spf13.com) | Safe, atomic move, copy, and replace primitives (this repo) |
+| [Pathologize](https://pathologize.spf13.com) | Safe file names and paths from untrusted input, on every OS |
+
 ## License
+
 This package is open-source and available under the Apache 2.0 License.
+
+---
+
+<p align="center">
+  <a href="https://fileflow.spf13.com">fileflow.spf13.com</a> ·
+  <a href="https://github.com/sponsors/spf13">Sponsor FileFlow</a>
+</p>
