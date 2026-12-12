@@ -66,6 +66,7 @@ func main() {
 | Custom naming | `FindAvailableNameInc` (default), `Cont`, `Auto`, `TS`, or your own `func(string) (string, error)` |
 | `deleteguard` | Parses a repository with `go/ast` and fails a test on any delete call outside an explicit allowlist |
 | `lock` | Cross-process advisory locks (`flock`, `LockFileEx`) whose lockfile is never unlinked on unlock |
+| `dedup` | Staged duplicate-file finder (ported from `fclones`): size → inode/hard-link → prefix → suffix → pooled SHA-256 |
 
 ### OS primitives behind the no-overwrite guarantee
 
@@ -214,6 +215,22 @@ Lockfiles are intentionally **never unlinked** on `Unlock`. On POSIX systems, re
 - `Unlock()` is idempotent, safe for concurrent callers, and guarantees the OS lock is released before returning.
 - Symlinks, directories, FIFOs, and other non-regular files are rejected with an error matching `fs.ErrInvalid`; handles are marked close-on-exec (and non-inheritable on Windows) so child processes never inherit held locks.
 - Options: `WithFileMode` (default `0600`, ignored on Windows), `WithDirMode` (default `0755`), `WithNoCreateDirs`, and `WithBackoff(initial, max)`.
+
+### Duplicate finding (`dedup`)
+Subpackage `github.com/spf13/fileflow/dedup` ports the staged duplicate-finding pipeline from [fclones](https://github.com/pkolaczk/fclones) (MIT) into pure Go. It is strictly read-only and eliminates unique files with minimal I/O by narrowing candidates across six stages: bounded-parallel walk (skipping symlinks, FIFOs, sockets, and devices), exact size grouping, inode/hard-link collapsing (so hard links to the same inode are never flagged as duplicate waste), 16 KiB prefix hashing, 16 KiB suffix hashing, and pooled 256 KiB streaming SHA-256.
+
+```go
+import "github.com/spf13/fileflow/dedup"
+
+res, err := dedup.Find(ctx, []string{"photos", "backups"}, dedup.Options{
+    Exclude: []string{".git", "*.tmp"},
+})
+if err != nil {
+    log.Fatal(err)
+}
+fmt.Printf("groups=%d bytes_saved=%d full_hashed=%d\n",
+    len(res.Groups), res.Stats.BytesSaved, res.Stats.FullHashed)
+```
 
 ### Replace
 Use `Replace` when updating a canonical file such as `config.toml`, where a conflict-suffixed filename would leave readers using the old content. This is a move: on success the source is consumed and the returned path is exactly `dst`, including when creating the destination for the first time.
