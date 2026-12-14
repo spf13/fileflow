@@ -44,6 +44,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -642,6 +643,23 @@ func compare(ctx context.Context, file1, file2 string, h hash.Hash) (bool, error
 	}
 	defer func() { _ = f2.Close() }()
 
+	// Two paths that resolve to one regular file (a hard link, a symlink, or
+	// the same path twice) are identical by construction: no copy separates
+	// them, so there is nothing to read. The digest path and cancellable path
+	// still read, since they have work of their own to do. Directories are
+	// excluded: two stats of one directory agree, but only reading reports
+	// that dirs have no content. The stats above only gate the check: they can
+	// go stale if a path is replaced between the stat and the open, so
+	// identity is confirmed on the open descriptions, which cannot be
+	// redirected.
+	if h == nil && ctx.Done() == nil && os.SameFile(f1Info, f2Info) {
+		o1, err1 := f1.Stat()
+		o2, err2 := f2.Stat()
+		if err1 == nil && err2 == nil && o1.Mode().IsRegular() && os.SameFile(o1, o2) {
+			return true, nil
+		}
+	}
+
 	var r1, r2 io.Reader = f1, f2
 	if ctx.Done() != nil {
 		r1, r2 = ctxReader{ctx, f1}, ctxReader{ctx, f2}
@@ -649,7 +667,7 @@ func compare(ctx context.Context, file1, file2 string, h hash.Hash) (bool, error
 	if h != nil {
 		r1 = io.TeeReader(r1, h)
 	}
-	return readersEqual(r1, r2)
+	return readersEqual(r1, r2, f1Info.Size())
 }
 
 // ctxReader fails reads with ctx's error once ctx is done.
@@ -665,10 +683,44 @@ func (r ctxReader) Read(p []byte) (int, error) {
 	return r.r.Read(p)
 }
 
-func readersEqual(r1, r2 io.Reader) (bool, error) {
-	const chunk = 64 * 1024
-	b1 := make([]byte, chunk)
-	b2 := make([]byte, chunk)
+// equalChunk is the largest number of bytes compared per read round. It is
+// large enough to keep the two read syscalls per round amortised and small
+// enough that the working set stays in the CPU's caches. A smaller pair of
+// files gets exactly-sized buffers instead, so a short comparison never pays
+// for scratch space it will not use.
+const equalChunk = 64 * 1024
+
+// equalBufferPool recycles the two comparison buffers, so a comparison of
+// equalChunk-sized rounds costs no per-call scratch allocation. Each pooled
+// entry holds both buffers in one backing array; only its address travels
+// through the pool.
+var equalBufferPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 2*equalChunk)
+		return &b
+	},
+}
+
+// readersEqual compares r1 and r2 byte for byte. hint is the byte size both
+// readers are known to hold (they were size-checked before the call); it only
+// sizes the buffers, never the comparison, which always runs to EOF.
+func readersEqual(r1, r2 io.Reader, hint int64) (bool, error) {
+	chunk := equalChunk
+	if hint > 0 && hint < int64(chunk) {
+		chunk = int(hint)
+	}
+
+	var b1, b2 []byte
+	if chunk == equalChunk {
+		bufp := equalBufferPool.Get().(*[]byte)
+		defer equalBufferPool.Put(bufp)
+		buf := *bufp
+		b1, b2 = buf[:equalChunk], buf[equalChunk:]
+	} else {
+		// Small files: one right-sized allocation beats zeroing a full chunk.
+		buf := make([]byte, 2*chunk)
+		b1, b2 = buf[:chunk], buf[chunk:]
+	}
 
 	for {
 		// ReadFull fills each buffer unless the reader ends, so short reads

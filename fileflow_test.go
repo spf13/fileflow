@@ -27,6 +27,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -503,6 +504,7 @@ func TestReadersEqualShortReads(t *testing.T) {
 		name string
 		r1   io.Reader
 		r2   io.Reader
+		hint int64
 		want bool
 	}{
 		{
@@ -535,11 +537,25 @@ func TestReadersEqualShortReads(t *testing.T) {
 			r2:   bytes.NewReader(nil),
 			want: true,
 		},
+		{
+			name: "identical with an exact size hint",
+			r1:   shortReader{r: bytes.NewReader(data), max: 7},
+			r2:   bytes.NewReader(data),
+			hint: int64(len(data)),
+			want: true,
+		},
+		{
+			name: "different final byte with an exact size hint",
+			r1:   bytes.NewReader(data),
+			r2:   shortReader{r: bytes.NewReader(different), max: 3},
+			hint: int64(len(data)),
+			want: false,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := readersEqual(tt.r1, tt.r2)
+			got, err := readersEqual(tt.r1, tt.r2, tt.hint)
 			if err != nil {
 				t.Fatalf("readersEqual() error: %v", err)
 			}
@@ -588,6 +604,125 @@ func TestEqualLargeFiles(t *testing.T) {
 	if equal {
 		t.Error("Equal() = true for large files differing in final byte; want false")
 	}
+}
+
+// TestEqualSameInode covers the fast path for two paths that resolve to one
+// file: the same path twice, a hard link, and a symlink.
+func TestEqualSameInode(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.bin")
+	data := bytes.Repeat([]byte("same inode\n"), 1000)
+	if err := os.WriteFile(a, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	hard := filepath.Join(dir, "hard.bin")
+	if err := os.Link(a, hard); err != nil {
+		t.Skipf("hard links unsupported: %v", err)
+	}
+	sym := filepath.Join(dir, "sym.bin")
+	if err := os.Symlink(a, sym); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+
+	cases := []struct{ name, x, y string }{
+		{"same path", a, a},
+		{"hard link", a, hard},
+		{"symlink", sym, a},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := Equal(c.x, c.y)
+			if err != nil {
+				t.Fatalf("Equal() error: %v", err)
+			}
+			if !got {
+				t.Error("Equal() = false for one file reached by two paths; want true")
+			}
+		})
+	}
+
+	// A separate file with different content is still reported as different,
+	// whether it matches in size or not.
+	sameSize := append([]byte(nil), data...)
+	sameSize[0] ^= 0xff
+	other := filepath.Join(dir, "other.bin")
+	if err := os.WriteFile(other, sameSize, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Equal(a, other); err != nil || got {
+		t.Errorf("Equal() = %v, %v for differing content; want false, nil", got, err)
+	}
+	if got, err := Equal(a, filepath.Join(dir, "missing.bin")); err == nil || got {
+		t.Errorf("Equal() = %v, %v for a missing file; want false, error", got, err)
+	}
+
+	// The fast path only applies to regular files: a directory passed twice
+	// keeps the error the read path reports for it.
+	if got, err := Equal(dir, dir); err == nil || got {
+		t.Errorf("Equal() = %v, %v for a directory compared with itself; want false, error", got, err)
+	}
+}
+
+// TestEqualEmptyFiles covers the zero-byte comparison.
+func TestEqualEmptyFiles(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.bin")
+	b := filepath.Join(dir, "b.bin")
+	for _, p := range []string{a, b} {
+		if err := os.WriteFile(p, nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := Equal(a, b); err != nil || !got {
+		t.Errorf("Equal() = %v, %v for two empty files; want true, nil", got, err)
+	}
+	if err := os.WriteFile(a, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Equal(a, b); err != nil || got {
+		t.Errorf("Equal() = %v, %v for one empty file; want false, nil", got, err)
+	}
+}
+
+// TestEqualConcurrent exercises the shared comparison buffers from many
+// goroutines at once; run with -race.
+func TestEqualConcurrent(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.bin")
+	same := filepath.Join(dir, "same.bin")
+	diff := filepath.Join(dir, "diff.bin")
+	data := make([]byte, 3*equalChunk+7)
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
+	if err := os.WriteFile(a, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(same, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	other := append([]byte(nil), data...)
+	other[len(other)-1] ^= 0xff
+	if err := os.WriteFile(diff, other, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 16; j++ {
+				if got, err := Equal(a, same); err != nil || !got {
+					t.Errorf("Equal(a, same) = %v, %v; want true, nil", got, err)
+				}
+				if got, err := Equal(a, diff); err != nil || got {
+					t.Errorf("Equal(a, diff) = %v, %v; want false, nil", got, err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestCopy(t *testing.T) {
@@ -1939,6 +2074,10 @@ func TestEqualHonoursContext(t *testing.T) {
 	if same, err := equal(ctx, a, b); same || !errors.Is(err, context.Canceled) {
 		t.Fatalf("equal(cancelled) = %v, %v; want false, context.Canceled", same, err)
 	}
+	// The same-inode fast path must not bypass cancellation either.
+	if same, err := equal(ctx, a, a); same || !errors.Is(err, context.Canceled) {
+		t.Fatalf("equal(cancelled, same path) = %v, %v; want false, context.Canceled", same, err)
+	}
 	if same, err := equal(context.Background(), a, b); !same || err != nil {
 		t.Fatalf("equal = %v, %v; want true, nil", same, err)
 	}
@@ -2150,7 +2289,7 @@ func TestFindAvailableNameDotfiles(t *testing.T) {
 }
 
 func TestReadersEqualChunkBoundaries(t *testing.T) {
-	const chunk = 64 * 1024
+	const chunk = equalChunk
 	data := make([]byte, 2*chunk+1)
 	for i := range data {
 		data[i] = byte(i % 251)
@@ -2163,21 +2302,24 @@ func TestReadersEqualChunkBoundaries(t *testing.T) {
 	tests := []struct {
 		name string
 		a, b []byte
+		hint int64
 		want bool
 	}{
-		{"one chunk", data[:chunk], data[:chunk], true},
-		{"two chunks", data[:2*chunk], data[:2*chunk], true},
-		{"two chunks plus one", data, data, true},
-		{"prefix ends on boundary", data[:chunk], data[:chunk+1], false},
-		{"longer ends on boundary", data[:chunk+1], data[:chunk], false},
-		{"prefix of two chunks", data[:2*chunk], data, false},
-		{"differs at first byte of second chunk", data[:2*chunk], flip(2*chunk, chunk), false},
-		{"differs at last byte of first chunk", data[:2*chunk], flip(2*chunk, chunk-1), false},
-		{"differs at final byte", data, flip(len(data), len(data)-1), false},
+		{"one chunk", data[:chunk], data[:chunk], 0, true},
+		{"two chunks", data[:2*chunk], data[:2*chunk], 0, true},
+		{"two chunks plus one", data, data, 0, true},
+		{"prefix ends on boundary", data[:chunk], data[:chunk+1], 0, false},
+		{"longer ends on boundary", data[:chunk+1], data[:chunk], 0, false},
+		{"prefix of two chunks", data[:2*chunk], data, 0, false},
+		{"differs at first byte of second chunk", data[:2*chunk], flip(2*chunk, chunk), 0, false},
+		{"differs at last byte of first chunk", data[:2*chunk], flip(2*chunk, chunk-1), 0, false},
+		{"differs at final byte", data, flip(len(data), len(data)-1), 0, false},
+		{"undersized hint still compares to EOF", data, data, 100, true},
+		{"undersized hint still finds a final byte change", data, flip(len(data), len(data)-1), 100, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := readersEqual(shortReader{r: bytes.NewReader(tt.a), max: 4093}, bytes.NewReader(tt.b))
+			got, err := readersEqual(shortReader{r: bytes.NewReader(tt.a), max: 4093}, bytes.NewReader(tt.b), tt.hint)
 			if err != nil || got != tt.want {
 				t.Fatalf("readersEqual = %v, %v; want %v", got, err, tt.want)
 			}
