@@ -195,7 +195,15 @@ func (f *Flow) ensureDir(dst string) error {
 	if f.NoCreateDirs {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), f.dirMode()); err != nil {
+	return f.makeDir(filepath.Dir(dst))
+}
+
+// makeDir creates dir and any missing parents, unless NoCreateDirs is set.
+func (f *Flow) makeDir(dir string) error {
+	if f.NoCreateDirs {
+		return nil
+	}
+	if err := os.MkdirAll(dir, f.dirMode()); err != nil {
 		return fmt.Errorf("creating destination directory: %w", err)
 	}
 	return nil
@@ -372,35 +380,51 @@ func (f *Flow) MoveResult(ctx context.Context, src, dst string) (Result, error) 
 	return r, nil
 }
 
+// dstEntry describes what occupies a destination path, as seen by Lstat.
+// same is set only for a regular file that is the same file as src; a
+// symlink is left to the caller, which resolves it only when it matters.
+type dstEntry struct {
+	exists  bool
+	regular bool
+	symlink bool
+	same    bool
+}
+
 // resolveDst decides where an operation on src may write. It returns the
 // destination path to use and whether dst already holds content identical
 // to src (in which case no write is needed). When verify is set and dst is
 // identical, sum is src's digest, computed during the comparison.
 func (f *Flow) resolveDst(ctx context.Context, src, dst string, verify bool) (path string, identical bool, sum Digest, err error) {
-	if sameFile(src, dst) {
+	if src == dst {
 		return "", false, sum, ErrSameFile
 	}
-	if !taken(dst) {
+	// One Lstat of dst decides the common cases: an absent destination is
+	// free and cannot be the same file, a regular file reuses that stat for
+	// the identity check, and only a symlink at dst is resolved with Stat.
+	// A symlink is an occupied name for dedup unless it points back at src,
+	// so Move cannot delete src because a link points at a copy.
+	d := lstatDst(src, dst)
+	if !d.exists {
+		// Missing or inaccessible: nothing to dedup against or name around.
 		return dst, false, sum, nil
 	}
-	// Lstat: a symlink at dst is an occupied name, never followed for
-	// dedup, so Move cannot delete src because a link points at a copy.
-	if info, err := os.Lstat(dst); err == nil {
-		if info.Mode().IsRegular() {
-			var h hash.Hash
-			if verify {
-				h = sha256.New()
+	if d.same || (d.symlink && sameFile(src, dst)) {
+		return "", false, sum, ErrSameFile
+	}
+	if d.regular {
+		var h hash.Hash
+		if verify {
+			h = sha256.New()
+		}
+		same, err := compare(ctx, src, dst, h)
+		if err != nil {
+			return "", false, sum, fmt.Errorf("checking file identity: %w", err)
+		}
+		if same {
+			if h != nil {
+				h.Sum(sum[:0])
 			}
-			same, err := compare(ctx, src, dst, h)
-			if err != nil {
-				return "", false, sum, fmt.Errorf("checking file identity: %w", err)
-			}
-			if same {
-				if h != nil {
-					h.Sum(sum[:0])
-				}
-				return dst, true, sum, nil
-			}
+			return dst, true, sum, nil
 		}
 	}
 	// dst holds different content, a directory, a dangling symlink, or a
@@ -421,14 +445,15 @@ func Rename(src, dst string) (string, error) {
 
 // publishWithRetry resolves naming conflicts, stages the source if needed, and
 // publishes to the resolved destination with no-replace retry on fs.ErrExist.
-// When verify is set, the Result's digest comes from the identical-destination
-// comparison or from stage.
+// stage receives the resolved destination, so a copy stages inside the
+// directory it is about to publish into. When verify is set, the Result's
+// digest comes from the identical-destination comparison or from stage.
 func (f *Flow) publishWithRetry(
 	ctx context.Context,
 	src, dst string,
 	verify bool,
 	onIdentical func() error,
-	stage func() (stagedPath string, sum Digest, cleanup func(), err error),
+	stage func(dst string) (stagedPath string, sum Digest, cleanup func(), err error),
 ) (Result, error) {
 	var staged string
 	var sum Digest
@@ -454,17 +479,26 @@ func (f *Flow) publishWithRetry(
 			}
 			return r, nil
 		}
-		if err := f.ensureDir(path); err != nil {
-			return Result{}, &ErrFailedMovingFile{Err: err, Src: src, Dst: path}
-		}
 		if staged == "" {
-			staged, sum, cleanup, err = stage()
+			staged, sum, cleanup, err = stage(path)
 			if err != nil {
 				return Result{}, &ErrFailedMovingFile{Err: err, Src: src, Dst: path}
 			}
 		}
 
 		err = renameNoReplace(staged, path, f.AllowOverwriteFallback)
+		if err != nil && !f.NoCreateDirs && errors.Is(err, fs.ErrNotExist) {
+			// A FindAvailableName may route the conflict into a directory
+			// that does not exist yet. Create it and retry once, but only
+			// when the parent is what is missing: a vanished source or
+			// staging file does not get a retry loop.
+			if dir := filepath.Dir(path); !taken(dir) {
+				if mkErr := f.makeDir(dir); mkErr != nil {
+					return Result{}, &ErrFailedMovingFile{Err: mkErr, Src: src, Dst: path}
+				}
+				err = renameNoReplace(staged, path, f.AllowOverwriteFallback)
+			}
+		}
 		if err == nil {
 			_ = syncDir(filepath.Dir(path))
 			return Result{Path: path, Digest: sum}, nil
@@ -511,7 +545,7 @@ func (f *Flow) rename(ctx context.Context, src, dst string, verify bool) (r Resu
 			return &ErrFailedRemovingOriginal{Err: err, File: src}
 		}
 		return nil
-	}, func() (string, Digest, func(), error) {
+	}, func(string) (string, Digest, func(), error) {
 		return src, Digest{}, nil, nil
 	})
 	return r, renamed, err
@@ -794,7 +828,7 @@ func (f *Flow) CopyResult(ctx context.Context, src, dst string) (Result, error) 
 	}
 	return f.publishWithRetry(ctx, src, dst, f.Verify, func() error {
 		return nil
-	}, func() (string, Digest, func(), error) {
+	}, func(dst string) (string, Digest, func(), error) {
 		tmpName, sum, err := f.copyToTemp(ctx, src, filepath.Dir(dst))
 		if err != nil {
 			return "", sum, nil, err
@@ -830,6 +864,16 @@ func (f *Flow) copyToTemp(ctx context.Context, src, dir string) (string, Digest,
 	}
 
 	tmp, err := os.CreateTemp(dir, ".fileflow-*")
+	if err != nil && errors.Is(err, fs.ErrNotExist) && !f.NoCreateDirs && !taken(dir) {
+		// The parent is missing: create it and retry once, so a copy into
+		// an existing directory never pays for a directory check. A
+		// dangling symlink at dir is taken, so it fails with the create
+		// error instead of a misleading directory-creation error.
+		if mkErr := f.makeDir(dir); mkErr != nil {
+			return "", sum, mkErr
+		}
+		tmp, err = os.CreateTemp(dir, ".fileflow-*")
+	}
 	if err != nil {
 		return "", sum, fmt.Errorf("creating temporary destination file: %w", err)
 	}
@@ -871,7 +915,7 @@ func (f *Flow) copyToTemp(ctx context.Context, src, dir string) (string, Digest,
 		}
 	}
 
-	if err := os.Chmod(tmpName, sourceInfo.Mode()); err != nil {
+	if err := tmp.Chmod(sourceInfo.Mode()); err != nil {
 		return "", sum, fmt.Errorf("setting destination file mode: %w", err)
 	}
 

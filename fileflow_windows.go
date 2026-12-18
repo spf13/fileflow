@@ -4,6 +4,7 @@ package fileflow
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"syscall"
 
@@ -20,6 +21,27 @@ func isCrossDeviceError(err error) bool {
 }
 
 func syncDir(dir string) error { return nil }
+
+// lstatDst reports what occupies path, without following a final symlink,
+// and whether an existing regular file is the same file as src. A symlink is
+// resolved by the caller, which compares it only when it matters.
+func lstatDst(src, path string) dstEntry {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return dstEntry{}
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return dstEntry{exists: true, symlink: true}
+	}
+	if !info.Mode().IsRegular() {
+		return dstEntry{exists: true}
+	}
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return dstEntry{exists: true, regular: true}
+	}
+	return dstEntry{exists: true, regular: true, same: os.SameFile(srcInfo, info)}
+}
 
 // renameNoReplace renames src to dst, failing with an error satisfying
 // errors.Is(err, fs.ErrExist) if dst already exists. It never overwrites dst.

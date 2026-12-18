@@ -14,19 +14,13 @@ func isCrossDeviceError(err error) bool {
 	return errors.Is(err, syscall.EXDEV)
 }
 
-// syncDir fsyncs the directory at dir to ensure a newly created or
-// renamed entry is durable on storage. Errors EINVAL, EBADF, ENOTSUP,
-// and EROFS are ignored (special filesystems that do not support fsync).
-func syncDir(dir string) error {
-	f, err := os.Open(dir)
-	if err != nil {
-		return nil
-	}
-	defer func() { _ = f.Close() }()
-	if err := f.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.EBADF) && !errors.Is(err, syscall.ENOTSUP) && !errors.Is(err, syscall.EROFS) {
-		return err
-	}
-	return nil
+// isIgnorableSyncErr reports whether an fsync of a directory failed with an
+// error special filesystems (or platforms without directory fsync) return
+// when they cannot sync a directory. Such a failure must not fail an
+// otherwise good write.
+func isIgnorableSyncErr(err error) bool {
+	return errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EBADF) ||
+		errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EROFS)
 }
 
 // renameNoReplace renames src to dst, failing with an error satisfying

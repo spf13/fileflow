@@ -29,7 +29,73 @@ func BenchmarkCopy(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
+		b.StopTimer()
 		if err := os.Remove(final); err != nil {
+			b.Fatal(err)
+		}
+		b.StartTimer()
+	}
+}
+
+// BenchmarkCopySmall measures a 4 KiB copy into a fresh destination. The
+// cleanup removal runs outside the timed section, so it adds neither latency
+// nor allocations to the measurement.
+func BenchmarkCopySmall(b *testing.B) {
+	tmpDir := b.TempDir()
+	src := filepath.Join(tmpDir, "src.bin")
+	dst := filepath.Join(tmpDir, "dst.bin")
+
+	const size = 4 << 10
+	data := make([]byte, size)
+	if _, err := rand.Read(data); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(src, data, 0644); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.SetBytes(size)
+	b.ResetTimer()
+	for b.Loop() {
+		final, err := Copy(src, dst)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.StopTimer()
+		if err := os.Remove(final); err != nil {
+			b.Fatal(err)
+		}
+		b.StartTimer()
+	}
+}
+
+// BenchmarkMoveSameFS measures a 4 KiB same-filesystem move. It alternates
+// between two names so each iteration consumes the previous destination and
+// nothing needs cleaning up inside the timed section.
+func BenchmarkMoveSameFS(b *testing.B) {
+	tmpDir := b.TempDir()
+	a := filepath.Join(tmpDir, "a.bin")
+	bb := filepath.Join(tmpDir, "b.bin")
+
+	const size = 4 << 10
+	data := make([]byte, size)
+	if _, err := rand.Read(data); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(a, data, 0644); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.SetBytes(size)
+	b.ResetTimer()
+	for i := 0; b.Loop(); i++ {
+		src, dst := a, bb
+		if i%2 == 1 {
+			src, dst = bb, a
+		}
+		if _, err := Move(src, dst); err != nil {
 			b.Fatal(err)
 		}
 	}

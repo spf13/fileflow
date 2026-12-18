@@ -18,6 +18,7 @@ package fileflow
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -1229,6 +1230,74 @@ func TestCustomFindAvailableName(t *testing.T) {
 	}
 }
 
+// TestFindAvailableNameSubdir covers a namer that routes a conflict into a
+// directory that does not exist yet. Copy, Move, and Rename must create it
+// (unless NoCreateDirs is set) and publish through the resolved path.
+func TestFindAvailableNameSubdir(t *testing.T) {
+	ops := map[string]func(f *Flow, src, dst string) (string, error){
+		"Copy":   func(f *Flow, src, dst string) (string, error) { return f.Copy(src, dst) },
+		"Move":   func(f *Flow, src, dst string) (string, error) { return f.Move(src, dst) },
+		"Rename": func(f *Flow, src, dst string) (string, error) { return f.Rename(src, dst) },
+	}
+	for name, op := range ops {
+		t.Run(name, func(t *testing.T) {
+			setup := func(t *testing.T) (dir, src, dst, conflict string) {
+				t.Helper()
+				dir = t.TempDir()
+				src = filepath.Join(dir, "src.txt")
+				dst = filepath.Join(dir, "dst.txt")
+				conflict = filepath.Join(dir, "conflicts", "dst.txt")
+				if err := os.WriteFile(src, []byte("data"), 0644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(dst, []byte("taken"), 0644); err != nil {
+					t.Fatal(err)
+				}
+				return dir, src, dst, conflict
+			}
+			namer := func(conflict string) func(string) (string, error) {
+				return func(string) (string, error) { return conflict, nil }
+			}
+
+			t.Run("CreatesDir", func(t *testing.T) {
+				_, src, dst, conflict := setup(t)
+				f := Flow{FindAvailableName: namer(conflict)}
+				final, err := op(&f, src, dst)
+				if err != nil {
+					t.Fatalf("%s() error: %v", name, err)
+				}
+				if final != conflict {
+					t.Errorf("%s() = %q; want %q", name, final, conflict)
+				}
+				assertContents(t, final, []byte("data"))
+				assertContents(t, dst, []byte("taken"))
+				if name == "Copy" {
+					assertContents(t, src, []byte("data"))
+				} else if Exists(src) {
+					t.Errorf("%s left the source behind", name)
+				}
+			})
+
+			t.Run("NoCreateDirs", func(t *testing.T) {
+				_, src, dst, conflict := setup(t)
+				f := Flow{NoCreateDirs: true, FindAvailableName: namer(conflict)}
+				final, err := op(&f, src, dst)
+				if !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("%s() error = %v; want fs.ErrNotExist", name, err)
+				}
+				if final != "" {
+					t.Errorf("%s() = %q; want empty path", name, final)
+				}
+				if _, err := os.Stat(filepath.Dir(conflict)); !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("%s created the conflict directory with NoCreateDirs", name)
+				}
+				assertContents(t, src, []byte("data"))
+				assertContents(t, dst, []byte("taken"))
+			})
+		})
+	}
+}
+
 func TestFindAvailableNameInc(t *testing.T) {
 	tempDir := t.TempDir()
 
@@ -2366,6 +2435,82 @@ func TestDirectoryShapedDstRejected(t *testing.T) {
 	}
 }
 
+// TestDestinationDirDanglingSymlink pins that a destination directory that is
+// a dangling symlink fails with the original write error instead of trying to
+// create a directory over the link.
+func TestDestinationDirDanglingSymlink(t *testing.T) {
+	ops := map[string]func(f *Flow, src, dst string) (string, error){
+		"Copy":   func(f *Flow, src, dst string) (string, error) { return f.Copy(src, dst) },
+		"Move":   func(f *Flow, src, dst string) (string, error) { return f.Move(src, dst) },
+		"Rename": func(f *Flow, src, dst string) (string, error) { return f.Rename(src, dst) },
+	}
+	for name, op := range ops {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			src := filepath.Join(dir, "src.txt")
+			if err := os.WriteFile(src, []byte("data"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(dir, "dangling")
+			missing := filepath.Join(dir, "missing")
+			if err := os.Symlink(missing, link); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			got, err := op(&Flow{}, src, filepath.Join(link, "dst.txt"))
+			if !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("%s() error = %v; want fs.ErrNotExist", name, err)
+			}
+			if got != "" {
+				t.Errorf("%s() = %q; want empty path", name, got)
+			}
+			if strings.Contains(err.Error(), "creating destination directory") {
+				t.Errorf("%s() reported a directory-creation error for a dangling symlink: %v", name, err)
+			}
+			if _, statErr := os.Lstat(missing); !errors.Is(statErr, fs.ErrNotExist) {
+				t.Errorf("%s() created the dangling symlink's target", name)
+			}
+			assertContents(t, src, []byte("data"))
+		})
+	}
+}
+
+// TestIsFilePath pins the destination-shape check: an empty path, a trailing
+// separator, and a final element of "." or ".." name a directory, not a file.
+func TestIsFilePath(t *testing.T) {
+	sep := string(filepath.Separator)
+	cases := []struct {
+		dst  string
+		want bool
+	}{
+		{"", false},
+		{".", false},
+		{"..", false},
+		{"file.txt", true},
+		{"dir/file.txt", true},
+		{"dir" + sep, false},
+		{"dir" + sep + ".", false},
+		{"dir" + sep + "..", false},
+		{"dir" + sep + "file.txt", true},
+	}
+	if runtime.GOOS == "windows" {
+		// filepath.Base strips a drive letter only on Windows, so a
+		// drive-relative path still ends in "." or "..".
+		cases = append(cases, []struct {
+			dst  string
+			want bool
+		}{
+			{`C:.`, false},
+			{`C:..`, false},
+			{`C:\dir\file.txt`, true},
+		}...)
+	}
+	for _, c := range cases {
+		if got := isFilePath(c.dst); got != c.want {
+			t.Errorf("isFilePath(%q) = %v; want %v", c.dst, got, c.want)
+		}
+	}
+}
+
 func TestMoveOntoSymlinkToIdenticalFileKeepsSource(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "src.txt")
@@ -2390,5 +2535,93 @@ func TestMoveOntoSymlinkToIdenticalFileKeepsSource(t *testing.T) {
 	}
 	if target, err := os.Readlink(link); err != nil || target != orig {
 		t.Fatalf("symlink changed: %q, %v", target, err)
+	}
+}
+
+// TestCopyOntoSymlinkToSourceIsSameFile keeps Copy's identity check intact for
+// the one destination shape that must follow the link before deciding: a
+// symlink at dst that resolves to src itself is the same file, not a naming
+// conflict.
+func TestCopyOntoSymlinkToSourceIsSameFile(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.txt")
+	content := []byte("do not duplicate me")
+	if err := os.WriteFile(src, content, 0644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.txt")
+	if err := os.Symlink(src, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	final, err := Copy(src, link)
+	if !errors.Is(err, ErrSameFile) {
+		t.Fatalf("Copy() error = %v; want %v", err, ErrSameFile)
+	}
+	if final != "" {
+		t.Errorf("Copy() = %q; want empty string", final)
+	}
+	if target, err := os.Readlink(link); err != nil || target != src {
+		t.Fatalf("symlink changed: %q, %v", target, err)
+	}
+	if got, err := os.ReadFile(src); err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("source changed: %q, %v", got, err)
+	}
+	if Exists(filepath.Join(dir, "link-1.txt")) {
+		t.Error("Copy() wrote a conflict copy for a destination that is the source")
+	}
+}
+
+// TestCopyOntoHardlinkIsSameFile covers the other destination identity shape:
+// a second name for src's inode is the same file, not a copy target.
+func TestCopyOntoHardlinkIsSameFile(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.txt")
+	content := []byte("one inode, two names")
+	if err := os.WriteFile(src, content, 0644); err != nil {
+		t.Fatal(err)
+	}
+	hard := filepath.Join(dir, "hard.txt")
+	if err := os.Link(src, hard); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+
+	if final, err := Copy(src, hard); !errors.Is(err, ErrSameFile) || final != "" {
+		t.Fatalf("Copy() = %q, %v; want \"\", %v", final, err, ErrSameFile)
+	}
+	if got, err := os.ReadFile(hard); err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("hard-linked file changed: %q, %v", got, err)
+	}
+}
+
+// TestCopyVerifyCreatesMissingDirs covers the verified copy into a missing
+// destination tree: the directory is created on demand and the digest still
+// matches the bytes that landed.
+func TestCopyVerifyCreatesMissingDirs(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.bin")
+	payload := bytes.Repeat([]byte("verified payload\n"), 4096)
+	if err := os.WriteFile(src, payload, 0640); err != nil {
+		t.Fatal(err)
+	}
+
+	f := Flow{Verify: true}
+	dst := filepath.Join(dir, "a", "b", "dst.bin")
+	r, err := f.CopyResult(context.Background(), src, dst)
+	if err != nil {
+		t.Fatalf("CopyResult() error: %v", err)
+	}
+	if r.Path != dst {
+		t.Errorf("CopyResult() path = %q; want %q", r.Path, dst)
+	}
+	if want := sha256.Sum256(payload); r.Digest != want {
+		t.Errorf("CopyResult() digest = %x; want %x", r.Digest, want)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("copied content = %d bytes, %v; want %d bytes", len(got), err, len(payload))
+	}
+	if info, err := os.Stat(dst); err != nil || info.Mode().Perm() != 0640 {
+		t.Fatalf("copied mode = %v, %v; want 0640", info, err)
 	}
 }
