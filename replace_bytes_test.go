@@ -101,6 +101,66 @@ func TestReplaceBytesSyncFailurePreservesDestination(t *testing.T) {
 	assertNoStagingFiles(t, dir)
 }
 
+// TestReplaceBytesSyncSeesMode proves the staging file already carries perm
+// when it is synced, so a crash after the sync cannot publish the 0600 staging
+// mode.
+func TestReplaceBytesSyncSeesMode(t *testing.T) {
+	for _, perm := range []fs.FileMode{0600, 0444} {
+		t.Run(perm.String(), func(t *testing.T) {
+			if runtime.GOOS == "windows" && perm != 0444 {
+				t.Skip("Windows exposes only the read-only attribute, not permission bits")
+			}
+			dir := t.TempDir()
+			dst := filepath.Join(dir, "deck")
+			writeReplacementFixture(t, dst, "old deck")
+			var sawMode fs.FileMode
+			testHookReplaceSync = func(f *os.File) error {
+				info, err := f.Stat()
+				if err != nil {
+					return err
+				}
+				sawMode = info.Mode().Perm()
+				return nil
+			}
+			t.Cleanup(func() { testHookReplaceSync = nil })
+			if err := ReplaceBytes(dst, []byte("new deck"), perm); err != nil {
+				t.Fatal(err)
+			}
+			if sawMode != perm {
+				t.Errorf("staging mode at sync = %o; want %o", sawMode, perm)
+			}
+			assertReplacementContents(t, dst, "new deck")
+			if runtime.GOOS != "windows" {
+				info, err := os.Stat(dst)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := info.Mode().Perm(); got != perm {
+					t.Errorf("published mode = %o; want %o", got, perm)
+				}
+			}
+		})
+	}
+}
+
+// TestReplaceBytesSyncFailureReadOnlyCleansUp covers a failed sync after a
+// read-only perm was applied: the staging file is removed even though its mode
+// denies writing.
+func TestReplaceBytesSyncFailureReadOnlyCleansUp(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "deck")
+	writeReplacementFixture(t, dst, "old deck")
+	syncErr := errors.New("sync exploded")
+	testHookReplaceSync = func(*os.File) error { return syncErr }
+	t.Cleanup(func() { testHookReplaceSync = nil })
+	err := ReplaceBytes(dst, []byte("new deck"), 0444)
+	if !errors.Is(err, syncErr) {
+		t.Fatalf("ReplaceBytes error = %v; want %v", err, syncErr)
+	}
+	assertReplacementContents(t, dst, "old deck")
+	assertNoStagingFiles(t, dir)
+}
+
 // A directory-sync failure after the rename is the one error path that leaves
 // the new content published: the caller gets a non-nil error and dst already
 // holds the new bytes.

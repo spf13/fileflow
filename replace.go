@@ -74,7 +74,7 @@ func (f *Flow) Replace(src, dst string) (string, error) {
 	if err != nil {
 		return "", &ErrFailedMovingFile{Err: err, Src: src, Dst: dst}
 	}
-	defer func() { _ = os.Remove(tmp) }() // no-op after a successful publish
+	defer removeTemp(tmp) // no-op after a successful publish
 	if err := renameReplace(tmp, dst); err != nil {
 		return "", &ErrFailedMovingFile{Err: err, Src: src, Dst: dst}
 	}

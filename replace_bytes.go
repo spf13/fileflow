@@ -8,7 +8,8 @@ import (
 )
 
 // testHookReplaceSync, when non-nil, replaces the temporary file's Sync call.
-// It is set only by tests to exercise sync failures.
+// It is set only by tests to exercise sync failures; it runs after the staging
+// mode has been applied.
 var testHookReplaceSync func(*os.File) error
 
 // testHookReplaceRename, when non-nil, is called with the staging file's path
@@ -26,12 +27,13 @@ var testHookReplaceSyncDir func(dir string) error
 // read from an existing destination, and no suffixed name is ever chosen.
 //
 // The content is written to a temporary file created with mode 0600 in dst's
-// directory, synced, chmod-ed to perm, closed, and only then renamed onto dst,
+// directory, chmod-ed to perm, synced, closed, and only then renamed onto dst,
 // so the destination is never briefly readable with staging-file permissions or
-// partial content, and a mid-write crash leaves the old file intact. The
-// directory is synced after the rename (a no-op on Windows, which cannot sync a
-// directory). If dst is a symlink, the link itself is replaced, never the file
-// it points to. On Windows the rename overwrites an existing file via
+// partial content, a crash after the sync cannot publish the staging mode, and
+// a mid-write crash leaves the old file intact. The directory is synced after
+// the rename (a no-op on Windows, which cannot sync a directory). If dst is a
+// symlink, the link itself is replaced, never the file it points to. On
+// Windows the rename overwrites an existing file via
 // MoveFileEx(MOVEFILE_REPLACE_EXISTING), and perm only controls the read-only
 // attribute.
 //
@@ -84,11 +86,19 @@ func (f *Flow) ReplaceFunc(dst string, perm fs.FileMode, write func(io.Writer) e
 	defer func() {
 		if !published {
 			_ = tmp.Close()
-			_ = os.Remove(tmpName)
+			removeTemp(tmpName)
 		}
 	}()
 
 	if err := write(tmp); err != nil {
+		return &os.PathError{Op: "replace", Path: dst, Err: err}
+	}
+
+	// Permission is set on the open file before the sync so the fsync records
+	// the mode too, and before the rename so the published path never exists
+	// with the staging mode. A read-only perm denies reopening the file by
+	// path, so nothing after this point writes through tmpName.
+	if err := tmp.Chmod(perm); err != nil {
 		return &os.PathError{Op: "replace", Path: dst, Err: err}
 	}
 
@@ -97,12 +107,6 @@ func (f *Flow) ReplaceFunc(dst string, perm fs.FileMode, write func(io.Writer) e
 		sync = func() error { return testHookReplaceSync(tmp) }
 	}
 	if err := sync(); err != nil {
-		return &os.PathError{Op: "replace", Path: dst, Err: err}
-	}
-
-	// Permission is set on the open file before the rename so the published
-	// path never exists with the staging mode.
-	if err := tmp.Chmod(perm); err != nil {
 		return &os.PathError{Op: "replace", Path: dst, Err: err}
 	}
 	if err := tmp.Close(); err != nil {

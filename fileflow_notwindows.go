@@ -16,12 +16,18 @@ func isCrossDeviceError(err error) bool {
 
 // isIgnorableSyncErr reports whether an fsync of a directory failed with an
 // error special filesystems (or platforms without directory fsync) return
-// when they cannot sync a directory. Such a failure must not fail an
-// otherwise good write.
+// when they cannot sync a directory: EINVAL, EBADF, ENOTSUP, EROFS, or
+// ENOSYS. Such a failure must not fail an otherwise good write.
 func isIgnorableSyncErr(err error) bool {
 	return errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EBADF) ||
-		errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EROFS)
+		errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EROFS) ||
+		errors.Is(err, syscall.ENOSYS)
 }
+
+// removeTemp removes the temporary file at path, ignoring any error. Unix
+// unlink checks the directory's permissions rather than the file's, so a
+// read-only mode never blocks removal and is left untouched.
+func removeTemp(path string) { _ = os.Remove(path) }
 
 // renameNoReplace renames src to dst, failing with an error satisfying
 // errors.Is(err, fs.ErrExist) if dst already exists. It never overwrites dst.

@@ -762,24 +762,125 @@ func TestCopyPreservesMode(t *testing.T) {
 		t.Skipf("mode bits are not faithfully represented on %s", runtime.GOOS)
 	}
 
-	tempDir := t.TempDir()
-	srcPath := filepath.Join(tempDir, "source.txt")
-	dstPath := filepath.Join(tempDir, "dest.txt")
+	for _, mode := range []os.FileMode{0600, 0444} {
+		t.Run(mode.String(), func(t *testing.T) {
+			tempDir := t.TempDir()
+			srcPath := filepath.Join(tempDir, "source.txt")
+			dstPath := filepath.Join(tempDir, "dest.txt")
 
-	if err := os.WriteFile(srcPath, []byte("Hello World"), 0600); err != nil {
+			if err := os.WriteFile(srcPath, []byte("Hello World"), mode); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Copy(srcPath, dstPath); err != nil {
+				t.Fatalf("Copy() error: %v", err)
+			}
+
+			info, err := os.Stat(dstPath)
+			if err != nil {
+				t.Fatalf("stat destination: %v", err)
+			}
+			if got := info.Mode().Perm(); got != mode {
+				t.Errorf("destination mode = %v; want %v", got, mode)
+			}
+		})
+	}
+}
+
+// TestCopyReadOnlyFile covers a verified copy of a read-only source: the
+// destination mode is applied before the fsync, and verification reads the
+// open temporary file, so the copy neither fails nor loses the mode.
+func TestCopyReadOnlyFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skipf("mode bits are not faithfully represented on %s", runtime.GOOS)
+	}
+
+	dir := t.TempDir()
+	src := filepath.Join(dir, "source.txt")
+	dst := filepath.Join(dir, "dest.txt")
+	if err := os.WriteFile(src, []byte("Hello World"), 0444); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Copy(srcPath, dstPath); err != nil {
+
+	f := Flow{Verify: true}
+	final, err := f.Copy(src, dst)
+	if err != nil {
 		t.Fatalf("Copy() error: %v", err)
 	}
+	if final != dst {
+		t.Errorf("Copy() = %q; want %q", final, dst)
+	}
+	assertContents(t, dst, []byte("Hello World"))
 
-	info, err := os.Stat(dstPath)
+	info, err := os.Stat(dst)
 	if err != nil {
 		t.Fatalf("stat destination: %v", err)
 	}
-	if got, want := info.Mode().Perm(), os.FileMode(0600); got != want {
-		t.Errorf("destination mode = %v; want %v", got, want)
+	if got := info.Mode().Perm(); got != 0444 {
+		t.Errorf("destination mode = %v; want 0444", got)
 	}
+}
+
+// TestCopySyncSeesMode proves the staging file already carries the source mode
+// when it is synced, so a crash after the sync cannot publish the 0600 staging
+// mode. It covers plain and verified copies.
+func TestCopySyncSeesMode(t *testing.T) {
+	for _, verify := range []bool{false, true} {
+		for _, mode := range []os.FileMode{0600, 0444} {
+			t.Run(fmt.Sprintf("verify=%t/%v", verify, mode), func(t *testing.T) {
+				if runtime.GOOS == "windows" && mode != 0444 {
+					t.Skipf("mode bits are not faithfully represented on %s", runtime.GOOS)
+				}
+				dir := t.TempDir()
+				src := filepath.Join(dir, "source.txt")
+				dst := filepath.Join(dir, "dest.txt")
+				if err := os.WriteFile(src, []byte("payload"), mode); err != nil {
+					t.Fatal(err)
+				}
+				var sawMode os.FileMode
+				testHookCopySync = func(f *os.File) error {
+					info, err := f.Stat()
+					if err != nil {
+						return err
+					}
+					sawMode = info.Mode().Perm()
+					return nil
+				}
+				t.Cleanup(func() { testHookCopySync = nil })
+
+				f := Flow{Verify: verify}
+				if _, err := f.Copy(src, dst); err != nil {
+					t.Fatalf("Copy() error: %v", err)
+				}
+				if sawMode != mode {
+					t.Errorf("staging mode at sync = %o; want %o", sawMode, mode)
+				}
+				assertContents(t, dst, []byte("payload"))
+			})
+		}
+	}
+}
+
+// TestCopySyncFailureReadOnlyCleansUp covers a failed sync after a read-only
+// source mode was applied: no destination and no staging file remain.
+func TestCopySyncFailureReadOnlyCleansUp(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "source.txt")
+	dst := filepath.Join(dir, "dest.txt")
+	if err := os.WriteFile(src, []byte("payload"), 0444); err != nil {
+		t.Fatal(err)
+	}
+	syncErr := errors.New("sync exploded")
+	testHookCopySync = func(*os.File) error { return syncErr }
+	t.Cleanup(func() { testHookCopySync = nil })
+
+	_, err := Copy(src, dst)
+	if !errors.Is(err, syncErr) {
+		t.Fatalf("Copy() error = %v; want %v", err, syncErr)
+	}
+	if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("destination exists after a failed sync: %v", err)
+	}
+	assertNoStagingFiles(t, dir)
 }
 
 // Fixed whole-second times are representable on every common filesystem.
@@ -1296,6 +1397,50 @@ func TestFindAvailableNameSubdir(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestCopyNameTakenAfterResolve covers a name another writer claims between
+// resolveDst choosing it and the publish rename. The namer returns a free
+// candidate but creates it before returning, so the first publish fails with
+// fs.ErrExist; Copy must re-resolve, choose the next free name, and publish
+// there without clobbering the racer's file.
+func TestCopyNameTakenAfterResolve(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.txt")
+	dst := filepath.Join(dir, "dst.txt")
+	srcContent := []byte("source data")
+	if err := os.WriteFile(src, srcContent, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("taken"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	claimed := filepath.Join(dir, "dst-1.txt")
+	free := filepath.Join(dir, "dst-2.txt")
+	racerContent := []byte("racer's data, do not clobber")
+	calls := 0
+	f := Flow{FindAvailableName: func(string) (string, error) {
+		calls++
+		if calls == 1 {
+			if err := os.WriteFile(claimed, racerContent, 0644); err != nil {
+				return "", err
+			}
+			return claimed, nil
+		}
+		return free, nil
+	}}
+
+	final, err := f.Copy(src, dst)
+	if err != nil {
+		t.Fatalf("Copy() error: %v", err)
+	}
+	if final != free {
+		t.Errorf("Copy() = %q; want %q", final, free)
+	}
+	assertContents(t, final, srcContent)
+	assertContents(t, claimed, racerContent)
+	assertContents(t, dst, []byte("taken"))
 }
 
 func TestFindAvailableNameInc(t *testing.T) {

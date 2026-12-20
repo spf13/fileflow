@@ -4,21 +4,18 @@ package fileflow
 
 import "golang.org/x/sys/unix"
 
-// openRetry opens path, retrying while the call is interrupted by a signal.
-func openRetry(path string, flag int) (int, error) {
-	for {
-		fd, err := unix.Open(path, flag, 0)
-		if !isEINTR(err) {
-			return fd, err
-		}
-	}
-}
-
 // syncDir fsyncs the directory at dir to ensure a newly created or
 // renamed entry is durable on storage. Errors EINVAL, EBADF, ENOTSUP,
-// and EROFS are ignored (special filesystems that do not support fsync).
+// EROFS, and ENOSYS are ignored (filesystems that do not support fsync).
 func syncDir(dir string) error {
-	fd, err := openRetry(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC)
+	var fd int
+	var err error
+	for {
+		fd, err = unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if !isEINTR(err) {
+			break
+		}
+	}
 	if err != nil {
 		return nil
 	}

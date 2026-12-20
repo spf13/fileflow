@@ -89,6 +89,84 @@ func TestCopyResultVerifyMismatch(t *testing.T) {
 	assertContents(t, src, data)
 }
 
+// TestCopyResultVerifyReadOnlyTamperedTemp covers a verified copy of a
+// read-only source whose temporary file is tampered with before the mode is
+// applied: verification detects the change through the open handle, and
+// cleanup removes the read-only temporary file.
+func TestCopyResultVerifyReadOnlyTamperedTemp(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
+	if err := os.WriteFile(src, []byte("source data"), 0444); err != nil {
+		t.Fatal(err)
+	}
+	corruptBeforeVerify(t)
+
+	f := Flow{Verify: true}
+	_, err := f.CopyResult(context.Background(), src, dst)
+	if !errors.Is(err, ErrDigestMismatch) {
+		t.Fatalf("CopyResult error = %v; want ErrDigestMismatch", err)
+	}
+	assertNoCopyOutput(t, dst)
+}
+
+// TestRemoveTemp covers removal of a temporary file whose mode makes it
+// read-only, and that a missing file is not an error.
+func TestRemoveTemp(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "temp")
+	if err := os.WriteFile(path, []byte("x"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	removeTemp(path)
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("removeTemp left %s: %v", path, err)
+	}
+	removeTemp(path)
+}
+
+// TestRemoveTempLeavesReadOnlyMode covers a directory that denies writing,
+// where removal must fail without touching any file's mode. Clearing a
+// read-only mode before retrying, as Windows needs, would loosen the file and
+// follow a symlink to loosen its target.
+func TestRemoveTempLeavesReadOnlyMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory permissions are POSIX-only")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, "temp")
+	if err := os.WriteFile(file, []byte("x"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "target")
+	if err := os.WriteFile(target, []byte("y"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+
+	removeTemp(file)
+	removeTemp(link)
+
+	for _, path := range []string{file, target} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat %s: %v", path, err)
+		}
+		if got := info.Mode().Perm(); got != 0o400 {
+			t.Errorf("%s mode = %v; want 0400", path, got)
+		}
+	}
+}
+
 func TestMoveResultSameFSVerify(t *testing.T) {
 	dir := t.TempDir()
 	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "sub", "dst")

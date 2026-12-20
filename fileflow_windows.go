@@ -4,7 +4,6 @@ package fileflow
 
 import (
 	"errors"
-	"io/fs"
 	"os"
 	"syscall"
 
@@ -22,25 +21,21 @@ func isCrossDeviceError(err error) bool {
 
 func syncDir(dir string) error { return nil }
 
-// lstatDst reports what occupies path, without following a final symlink,
-// and whether an existing regular file is the same file as src. A symlink is
-// resolved by the caller, which compares it only when it matters.
-func lstatDst(src, path string) dstEntry {
+// removeTemp removes the temporary file at path. Windows cannot delete a file
+// whose mode made it read-only, so a failed removal clears that attribute and
+// retries once. A symlink is left alone: the retry would follow it and modify
+// the target instead of the link.
+func removeTemp(path string) {
+	err := os.Remove(path)
+	if err == nil || os.IsNotExist(err) {
+		return
+	}
 	info, err := os.Lstat(path)
-	if err != nil {
-		return dstEntry{}
+	if err != nil || info.Mode()&os.ModeSymlink != 0 {
+		return
 	}
-	if info.Mode()&fs.ModeSymlink != 0 {
-		return dstEntry{exists: true, symlink: true}
-	}
-	if !info.Mode().IsRegular() {
-		return dstEntry{exists: true}
-	}
-	srcInfo, err := os.Stat(src)
-	if err != nil {
-		return dstEntry{exists: true, regular: true}
-	}
-	return dstEntry{exists: true, regular: true, same: os.SameFile(srcInfo, info)}
+	_ = os.Chmod(path, 0o600)
+	_ = os.Remove(path)
 }
 
 // renameNoReplace renames src to dst, failing with an error satisfying

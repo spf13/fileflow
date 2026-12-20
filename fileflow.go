@@ -72,8 +72,14 @@ var (
 )
 
 // testHookBeforeVerify, when non-nil, is called with the temporary file's
-// path after it is synced and before it is re-read for verification.
+// path once its content is written and before the source mode is applied and
+// the file is re-read for verification.
 var testHookBeforeVerify func(tmpName string)
+
+// testHookCopySync, when non-nil, replaces the staging file's Sync call in
+// copyToTemp. It is set only by tests to exercise sync failures and to observe
+// the staging file; it runs after the source mode has been applied.
+var testHookCopySync func(*os.File) error
 
 // Digest is a SHA-256 content digest.
 type Digest [sha256.Size]byte
@@ -92,6 +98,10 @@ type Result struct {
 // Flow provides per-instance configuration for file operations.
 // The zero value is ready to use. Configure a Flow before first use;
 // do not mutate it concurrently with calls to its methods.
+// Syncing the destination directory after an atomic publish is best-effort
+// for Copy, Move, Rename, and Replace: its errors are ignored, and the
+// publish still reports success. ReplaceBytes and ReplaceFunc instead return
+// a non-ignorable directory-sync error after the replacement is published.
 type Flow struct {
 	// FindAvailableName resolves naming conflicts when a destination
 	// already exists with different content.
@@ -509,6 +519,9 @@ func (f *Flow) publishWithRetry(
 			}
 		}
 		if err == nil {
+			// The entry is published; syncing the parent is best-effort
+			// durability that cannot be rolled back. A failure here must not
+			// report a completed publish as failed.
 			_ = syncDir(filepath.Dir(path))
 			return Result{Path: path, Digest: sum}, nil
 		}
@@ -844,10 +857,10 @@ func (f *Flow) CopyResult(ctx context.Context, src, dst string) (Result, error) 
 			return "", sum, nil, err
 		}
 		if err := ctx.Err(); err != nil {
-			_ = os.Remove(tmpName)
+			removeTemp(tmpName)
 			return "", sum, nil, err
 		}
-		return tmpName, sum, func() { _ = os.Remove(tmpName) }, nil
+		return tmpName, sum, func() { removeTemp(tmpName) }, nil
 	})
 }
 
@@ -893,7 +906,7 @@ func (f *Flow) copyToTemp(ctx context.Context, src, dir string) (string, Digest,
 		if !success {
 			// Best-effort cleanup; the original error is what matters.
 			_ = tmp.Close()
-			_ = os.Remove(tmpName)
+			removeTemp(tmpName)
 		}
 	}()
 
@@ -907,26 +920,37 @@ func (f *Flow) copyToTemp(ctx context.Context, src, dir string) (string, Digest,
 		return "", sum, fmt.Errorf("copying file content: %w", err)
 	}
 
-	if err := tmp.Sync(); err != nil {
-		return "", sum, fmt.Errorf("syncing file: %w", err)
-	}
-
 	if h != nil {
 		h.Sum(sum[:0])
 		if testHookBeforeVerify != nil {
 			testHookBeforeVerify(tmpName)
 		}
-		got, err := hashFile(ctx, tmpName)
+	}
+
+	// Apply the mode before Sync so the metadata is durable too. A read-only
+	// mode can deny writing through tmpName (Windows read-only attribute,
+	// 0444 permissions), so nothing writes by path after this point:
+	// verification reads the open file instead.
+	if err := tmp.Chmod(sourceInfo.Mode()); err != nil {
+		return "", sum, fmt.Errorf("setting destination file mode: %w", err)
+	}
+
+	sync := tmp.Sync
+	if testHookCopySync != nil {
+		sync = func() error { return testHookCopySync(tmp) }
+	}
+	if err := sync(); err != nil {
+		return "", sum, fmt.Errorf("syncing file: %w", err)
+	}
+
+	if h != nil {
+		got, err := hashOpenFile(ctx, tmp)
 		if err != nil {
 			return "", sum, fmt.Errorf("verifying copy: %w", err)
 		}
 		if got != sum {
 			return "", sum, ErrDigestMismatch
 		}
-	}
-
-	if err := tmp.Chmod(sourceInfo.Mode()); err != nil {
-		return "", sum, fmt.Errorf("setting destination file mode: %w", err)
 	}
 
 	if err := tmp.Close(); err != nil {
@@ -985,15 +1009,29 @@ func copyData(ctx context.Context, dst io.Writer, src io.Reader, total int64, pr
 // hashFile returns the SHA-256 digest of the file at path, stopping between
 // reads when ctx is done.
 func hashFile(ctx context.Context, path string) (Digest, error) {
-	var sum Digest
 	file, err := os.Open(path)
 	if err != nil {
-		return sum, err
+		return Digest{}, err
 	}
 	defer func() { _ = file.Close() }()
-	var r io.Reader = file
+	return hashOpenFile(ctx, file)
+}
+
+// hashOpenFile returns the SHA-256 digest of the open file f from its start,
+// stopping between reads when ctx is done. Reading through the open handle
+// keeps verification working after the destination mode has been applied,
+// which can deny reopening the file by path, and avoids a reopen race with a
+// writer. It does not notice an external rename over the temporary file's
+// name before publish: the handle still refers to the verified content while
+// that name may now refer to another file.
+func hashOpenFile(ctx context.Context, f *os.File) (Digest, error) {
+	var sum Digest
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return sum, err
+	}
+	var r io.Reader = f
 	if ctx.Done() != nil {
-		r = ctxReader{ctx, file}
+		r = ctxReader{ctx, f}
 	}
 	h := sha256.New()
 	if _, err := io.Copy(h, r); err != nil {
