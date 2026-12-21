@@ -64,7 +64,7 @@ func main() {
 | `RemoveVerified` | Deletes an original only after comparing every byte with each copy and checking that nothing changed just before the delete |
 | `Flow.Verify` | SHA-256 verification of the synced copy before anything is published |
 | `Flow.CopyExclusive` | Writes exactly the named file on a disk with no safe rename, then reads it back past the cache on macOS and compares size and digest |
-| Custom naming | `FindAvailableNameInc` (default), `Cont`, `Auto`, `TS`, or your own `func(string) (string, error)` |
+| Custom naming | `FindAvailableNameInc` (default), `FindAvailableNameCont`, `FindAvailableNameAuto`, `FindAvailableNameTS`, or your own `func(string) (string, error)` |
 | `deleteguard` | Fails a test on any use of a listed delete function outside an allowlist |
 | `lock` | Cross-process advisory locks (`flock`, `LockFileEx`) that never delete the lockfile |
 
