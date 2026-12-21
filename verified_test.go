@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // verifiedFixture writes data to dir/name and returns its path.
@@ -471,4 +472,41 @@ func TestVerifiedPrefixEdgeCases(t *testing.T) {
 	if err != nil || dstOff != 2 {
 		t.Errorf("dst cursor moved to %d (err %v); want 2", dstOff, err)
 	}
+}
+
+func TestRemoveVerifiedSourceDriftBetweenProofs(t *testing.T) {
+	dir := t.TempDir()
+	old := []byte("aaaa")
+	src := verifiedFixture(t, dir, "original", old)
+	dst1 := verifiedFixture(t, dir, "copy1", old)
+	dst2 := verifiedFixture(t, dir, "copy2", []byte("bbbb"))
+
+	// Both proofs pass on their own: dst1 matches the old bytes and dst2 the
+	// rewritten ones. Only the guard between proofs keeps src.
+	proofs := 0
+	original := proveCopyFunc
+	proveCopyFunc = func(srcPath, destPath string) (os.FileInfo, os.FileInfo, error) {
+		s, d, err := original(srcPath, destPath)
+		if err != nil {
+			return s, d, err
+		}
+		if proofs++; proofs == 1 {
+			if err := os.WriteFile(src, []byte("bbbb"), 0o644); err != nil {
+				t.Fatalf("rewriting source: %v", err)
+			}
+			// A distinct mtime keeps the drift visible on filesystems with
+			// coarse timestamps.
+			now := time.Now().Add(time.Minute)
+			if err := os.Chtimes(src, now, now); err != nil {
+				t.Fatalf("setting source time: %v", err)
+			}
+		}
+		return s, d, err
+	}
+	t.Cleanup(func() { proveCopyFunc = original })
+
+	if err := RemoveVerified(src, dst1, dst2); !errors.Is(err, ErrContentMismatch) {
+		t.Fatalf("RemoveVerified with source drift between proofs = %v; want ErrContentMismatch", err)
+	}
+	assertContents(t, src, []byte("bbbb"))
 }
