@@ -18,6 +18,7 @@ package fileflow
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -177,5 +178,46 @@ func TestRenameReservedSymlinkSource(t *testing.T) {
 	}
 	if _, err := os.Lstat(link); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("link still present: %v", err)
+	}
+}
+
+// TestCopyExclusivePermissionDenied covers a create error that is not a taken
+// name: it must not match fs.ErrExist.
+func TestCopyExclusivePermissionDenied(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.bin")
+	sub := filepath.Join(dir, "readonly")
+	if err := os.Mkdir(sub, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sub, 0o700) })
+	writeFixture(t, src, []byte("payload"))
+
+	var f Flow
+	_, err := f.CopyExclusive(context.Background(), src, filepath.Join(sub, "dst.bin"))
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("error = %v; want fs.ErrPermission", err)
+	}
+	if errors.Is(err, fs.ErrExist) {
+		t.Errorf("a denied permission matches fs.ErrExist: %v", err)
+	}
+}
+
+// TestCopyExclusiveSymlinkSource covers the same source rejection as Copy.
+func TestCopyExclusiveSymlinkSource(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.bin")
+	writeFixture(t, target, []byte("payload"))
+	link := filepath.Join(dir, "link.bin")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	var f Flow
+	if _, err := f.CopyExclusive(context.Background(), link, filepath.Join(dir, "dst.bin")); !errors.Is(err, fs.ErrInvalid) {
+		t.Fatalf("error = %v; want fs.ErrInvalid", err)
 	}
 }

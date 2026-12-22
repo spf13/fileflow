@@ -37,8 +37,8 @@ limitations under the License.
 // (exFAT, SMB, and the like), Move, Copy, and Rename to a new name fail by
 // default with ErrNoReplaceUnsupported; Copy has already written the whole
 // temporary file by then. RenameNoReplace is the bare primitive. Use
-// RenameReserved to rename there, and see its documentation for what a failure
-// leaves behind.
+// RenameReserved to rename there, or Flow.CopyExclusive to copy onto it; see
+// their documentation for what a failure leaves behind.
 package fileflow
 
 import (
@@ -75,9 +75,9 @@ var (
 	ErrSameFile           = errors.New("source and destination are the same")
 	ErrMaxAttemptsReached = errors.New("maximum increment attempts reached")
 
-	// ErrDigestMismatch reports that a copy made with Flow.Verify did not
-	// read back with the source's digest. Nothing is published and the
-	// source is left intact.
+	// ErrDigestMismatch reports that a copy did not read back with the source's
+	// digest. A copy made with Flow.Verify publishes nothing and leaves the
+	// source intact; CopyExclusive returns it too and leaves dst in place.
 	ErrDigestMismatch = errors.New("copy verification failed: digest mismatch")
 
 	// ErrNoReplaceUnsupported reports that a rename was refused because the
@@ -110,6 +110,19 @@ var testHookCopySync func(*os.File) error
 // renamePublish is the no-replace rename publishWithRetry uses. It is a
 // variable only so tests can inject a rename outcome on every platform.
 var renamePublish = renameNoReplace
+
+// testHookExclusiveBeforeVerify, when non-nil, is called with the finished
+// destination of CopyExclusive before it is read back for verification.
+var testHookExclusiveBeforeVerify func(dst string)
+
+// testHookExclusiveBeforeMakeDir, when non-nil, is called with the destination
+// of CopyExclusive after its first create reported a missing folder and before
+// the folder is created. It is a test seam for what appears in that gap.
+var testHookExclusiveBeforeMakeDir func(dst string)
+
+// testHookExclusiveReadBack, when non-nil, wraps the reader CopyExclusive
+// hashes during the read-back, so a test can observe its read requests.
+var testHookExclusiveReadBack func(io.Reader) io.Reader
 
 // Digest is a SHA-256 content digest.
 type Digest [sha256.Size]byte
@@ -568,7 +581,8 @@ func (f *Flow) resolveDst(ctx context.Context, src, dst string, verify bool) (pa
 			// left behind. Treat the name as occupied. With the option off a
 			// later run can still take such a file for a copy of an empty
 			// source and remove that source.
-			if !(f.AllowOverwriteFallback && d.size == 0) {
+			emptyMayBeReservation := f.AllowOverwriteFallback && d.size == 0
+			if !emptyMayBeReservation {
 				// Identical bytes are a reason to keep dst and drop src only
 				// if the two paths are shown to be different entries. Where
 				// inode numbers cannot show that (a share spelling one name
@@ -1121,6 +1135,15 @@ func copyData(ctx context.Context, dst io.Writer, src io.Reader, total int64, pr
 	if ctx.Done() == nil && progress == nil {
 		return io.Copy(dst, src)
 	}
+	return copyChunked(ctx, dst, src, total, progress)
+}
+
+// copyChunked copies with copyChunkSize reads and writes, checking ctx before
+// each read and calling progress after each write. It always uses its own
+// buffer, so a reader or writer with WriteTo or ReadFrom cannot shrink the
+// requests: that matters on a network filesystem, where each request is a round
+// trip.
+func copyChunked(ctx context.Context, dst io.Writer, src io.Reader, total int64, progress func(done, total int64)) (int64, error) {
 	buf := make([]byte, copyChunkSize)
 	var done int64
 	for {

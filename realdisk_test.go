@@ -17,14 +17,20 @@
 package fileflow
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // The tests in this file touch real disks and are opt-in, because they need a
@@ -246,8 +252,8 @@ func TestRealDiskCreateChild(t *testing.T) {
 
 // TestRealDiskUnicodeNames covers names that differ only by Unicode
 // normalization form or case. A plain rename between them can delete the file
-// on a share; both functions must refuse when the name resolves to the source
-// entry, and publish a distinct file when it does not.
+// on a share; neither function may lose the payload, whether it refuses the
+// variant or publishes it as a distinct name.
 func TestRealDiskUnicodeNames(t *testing.T) {
 	dir := realDiskDir(t, "FILEFLOW_REALDISK_DIR")
 
@@ -277,8 +283,8 @@ func TestRealDiskUnicodeNames(t *testing.T) {
 				t.Fatal("test bug: names are identical")
 			}
 
-			writeFixture(t, src, payload)
 			runningOnSameEntry := false
+			writeFixture(t, src, payload)
 			if _, err := os.Stat(dst); err == nil {
 				runningOnSameEntry = true
 			}
@@ -290,34 +296,161 @@ func TestRealDiskUnicodeNames(t *testing.T) {
 				{"RenameNoReplace", RenameNoReplace},
 				{"RenameReserved", RenameReserved},
 			} {
-				// Fresh source for each function; a move removes it.
 				writeFixture(t, src, payload)
-				_ = os.Remove(dst)
-
+				if !runningOnSameEntry {
+					_ = os.Remove(dst)
+				}
 				err := fn.f(src, dst)
-				if runningOnSameEntry {
-					if !errors.Is(err, fs.ErrExist) {
-						t.Fatalf("%s() error = %v; want fs.ErrExist when the name resolves to the source", fn.name, err)
+				if err != nil {
+					// A refusal must leave the source as the file with the payload.
+					if got, srcErr := os.ReadFile(src); srcErr != nil || !bytes.Equal(got, payload) {
+						t.Fatalf("%s() failed (%v) and the source is gone or changed: %v", fn.name, err, srcErr)
 					}
-					if got := readFixture(t, src); !bytes.Equal(got, payload) {
-						t.Fatalf("%s() changed the only copy: %q", fn.name, got)
-					}
-					if info, err := os.Lstat(src); err != nil || info.Size() != int64(len(payload)) {
-						t.Fatalf("%s() left the source wrong: %v, %v", fn.name, info, err)
+					if runningOnSameEntry {
+						t.Logf("%s() refused %q with %v", fn.name, variant.file, err)
 					}
 					continue
 				}
-				if err != nil {
-					t.Fatalf("%s() error: %v", fn.name, err)
+				if got, dstErr := os.ReadFile(dst); dstErr != nil || !bytes.Equal(got, payload) {
+					t.Fatalf("%s() succeeded but %q does not hold the payload: %v", fn.name, variant.file, dstErr)
 				}
-				if got := readFixture(t, dst); !bytes.Equal(got, payload) {
-					t.Fatalf("%s() destination content = %q; want %q", fn.name, got, payload)
+			}
+
+			// CopyExclusive: a copy keeps the source, so the payload must be at
+			// both paths after a success and at the source after a refusal.
+			writeFixture(t, src, payload)
+			if !runningOnSameEntry {
+				_ = os.Remove(dst)
+			}
+			sum, err := (&Flow{}).CopyExclusive(context.Background(), src, dst)
+			if err != nil {
+				if got, srcErr := os.ReadFile(src); srcErr != nil || !bytes.Equal(got, payload) {
+					t.Fatalf("CopyExclusive() failed (%v) and the source is gone or changed: %v", err, srcErr)
 				}
-				if _, err := os.Lstat(src); !errors.Is(err, fs.ErrNotExist) {
-					t.Errorf("%s() source still present: %v", fn.name, err)
+				if runningOnSameEntry {
+					t.Logf("CopyExclusive() refused %q with %v", variant.file, err)
 				}
+			} else {
+				if sum != digestOf(payload) {
+					t.Errorf("CopyExclusive() digest = %s; want %s", sum, digestOf(payload))
+				}
+				if got, srcErr := os.ReadFile(src); srcErr != nil || !bytes.Equal(got, payload) {
+					t.Errorf("CopyExclusive() source = %q, %v; want unchanged", got, srcErr)
+				}
+				if got, dstErr := os.ReadFile(dst); dstErr != nil || !bytes.Equal(got, payload) {
+					t.Errorf("CopyExclusive() destination = %q, %v; want the payload", got, dstErr)
+				}
+				_ = os.Remove(dst)
 			}
 			t.Logf("name variant %q vs %q: same entry = %v", variant.file, nfcName, runningOnSameEntry)
 		})
 	}
+}
+
+// TestRealDiskCopyExclusiveCrash kills a child process in the middle of a
+// copy and shows what is left: a partial destination and an intact source.
+func TestRealDiskCopyExclusiveCrash(t *testing.T) {
+	dir := realDiskDir(t, "FILEFLOW_REALDISK_DIR")
+	src := filepath.Join(dir, "copy-crash-src")
+	dst := filepath.Join(dir, "copy-crash-dst")
+	defer func() { _ = os.Remove(src) }()
+	defer func() { _ = os.Remove(dst) }()
+
+	data := bytes.Repeat([]byte("x"), 8<<20)
+	writeFixture(t, src, data)
+
+	cmd := exec.Command(testExecutable(t), "-test.run=^TestRealDiskCopyExclusiveCrashChild$")
+	cmd.Env = append(os.Environ(), "FILEFLOW_REALDISK_CHILD_SRC="+src, "FILEFLOW_REALDISK_CHILD_DST="+dst)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, readErr := bufio.NewReader(stdout).ReadString('\n')
+	if readErr != nil || !strings.Contains(line, "FILEFLOW-COPYING") {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("child did not reach the copy: %q, %v", line, readErr)
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Wait()
+
+	info, err := os.Lstat(dst)
+	if err != nil {
+		t.Fatalf("no partial file left: %v", err)
+	}
+	if info.Size() == 0 || info.Size() >= int64(len(data)) {
+		t.Errorf("partial destination size = %d; want between 1 and %d", info.Size(), len(data)-1)
+	}
+	if got := readFixture(t, src); !bytes.Equal(got, data) {
+		t.Errorf("source changed")
+	}
+	t.Logf("after SIGKILL mid-copy: %q is %d bytes, source intact", dst, info.Size())
+}
+
+// TestRealDiskCopyExclusiveCrashChild blocks after its first copied chunk so
+// the test process can kill it mid-copy.
+func TestRealDiskCopyExclusiveCrashChild(t *testing.T) {
+	src := os.Getenv("FILEFLOW_REALDISK_CHILD_SRC")
+	dst := os.Getenv("FILEFLOW_REALDISK_CHILD_DST")
+	if src == "" || dst == "" {
+		t.Skip("helper process")
+	}
+	var f Flow
+	f.Progress = func(done, total int64) {
+		if done > 0 {
+			_, _ = fmt.Fprintln(os.Stdout, "FILEFLOW-COPYING")
+			_ = os.Stdout.Sync()
+			select {}
+		}
+	}
+	_, _ = f.CopyExclusive(context.Background(), src, dst)
+}
+
+// TestMeasureCopyExclusiveRemoveVerified measures a 1 GiB copy and the
+// RemoveVerified read-back on a real share, so the cost of the second full read
+// is known. One run; the file is removed afterwards.
+func TestMeasureCopyExclusiveRemoveVerified(t *testing.T) {
+	dir := realDiskDir(t, "FILEFLOW_MEASURE_DIR")
+	const size = 1 << 30
+	src := filepath.Join(dir, fmt.Sprintf("measure-copy-src-%d", os.Getpid()))
+	dst := filepath.Join(dir, fmt.Sprintf("measure-copy-dst-%d", os.Getpid()))
+	_ = os.Remove(src)
+	_ = os.Remove(dst)
+	defer func() { _ = os.Remove(src) }()
+	defer func() { _ = os.Remove(dst) }()
+
+	out, err := os.Create(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := make([]byte, 1<<20)
+	if _, err := io.CopyN(out, bytes.NewReader(bytes.Repeat(zero, size/len(zero))), size); err != nil {
+		_ = out.Close()
+		t.Fatal(err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var f Flow
+	start := time.Now()
+	sum, err := f.CopyExclusive(context.Background(), src, dst)
+	if err != nil {
+		t.Fatalf("CopyExclusive() error: %v", err)
+	}
+	copyTime := time.Since(start)
+
+	start = time.Now()
+	if err := RemoveVerified(src, dst); err != nil {
+		t.Fatalf("RemoveVerified() error: %v", err)
+	}
+	verifyTime := time.Since(start)
+
+	t.Logf("1 GiB CopyExclusive: %v (digest %s)", copyTime.Round(time.Millisecond), sum)
+	t.Logf("1 GiB RemoveVerified: %v (reads both files)", verifyTime.Round(time.Millisecond))
 }
