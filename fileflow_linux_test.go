@@ -224,6 +224,59 @@ func TestDeepestMount(t *testing.T) {
 	}
 }
 
+// TestMountRelativeTwoMounts checks the positions mountRelative builds for one
+// share reached through two mounts, with the mount table supplied: a mount of
+// the share's root exposes the file at "photos/a.jpg" and a mount of the photos
+// folder at "a.jpg", so the two positions must name one file.
+func TestMountRelativeTwoMounts(t *testing.T) {
+	root := t.TempDir()
+	shareRoot := filepath.Join(root, "A")
+	photos := filepath.Join(root, "B")
+	bindPhotos := filepath.Join(root, "C")
+	for _, p := range []string{filepath.Join(shareRoot, "photos"), photos, bindPhotos} {
+		if err := os.MkdirAll(p, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	viaRoot := filepath.Join(shareRoot, "photos", "a.jpg")
+	viaPhotos := filepath.Join(photos, "a.jpg")
+	viaBind := filepath.Join(bindPhotos, "a.jpg")
+	for _, p := range []string{viaRoot, viaPhotos, viaBind} {
+		if err := os.WriteFile(p, []byte("only copy"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Spaces inside mount fields are escaped as \040.
+	escape := func(p string) string { return strings.ReplaceAll(p, " ", `\040`) }
+	mountinfo := []byte("1 1 0:1 / / rw - ext4 /dev/root rw\n" +
+		"2 1 0:2 / " + escape(shareRoot) + " rw - nfs 10.0.0.1:/share rw\n" +
+		"3 1 0:3 / " + escape(photos) + " rw - nfs 10.0.0.1:/share rw\n" +
+		// A bind mount of the photos folder carries it as the mount's root.
+		"4 1 0:4 /photos " + escape(bindPhotos) + " rw - ext4 /dev/sda rw\n")
+
+	atRoot, ok := mountRelative(viaRoot, mountinfo)
+	if !ok {
+		t.Fatal("mountRelative could not locate the mount of the share's root")
+	}
+	atPhotos, ok := mountRelative(viaPhotos, mountinfo)
+	if !ok {
+		t.Fatal("mountRelative could not locate the mount of the photos folder")
+	}
+	atBind, ok := mountRelative(viaBind, mountinfo)
+	if !ok {
+		t.Fatal("mountRelative could not locate the bind mount")
+	}
+	if atRoot.rel != "photos/a.jpg" || atPhotos.rel != "a.jpg" {
+		t.Errorf("positions = %q, %q; want %q, %q", atRoot.rel, atPhotos.rel, "photos/a.jpg", "a.jpg")
+	}
+	if atBind.rel != atRoot.rel {
+		t.Errorf("bind mount position = %q; want %q", atBind.rel, atRoot.rel)
+	}
+	if !positionSuffix(atRoot.rel, atPhotos.rel) {
+		t.Errorf("positionSuffix(%q, %q) = false; want true", atRoot.rel, atPhotos.rel)
+	}
+}
+
 func TestUnescapeMount(t *testing.T) {
 	// One pass: the kernel escapes a backslash as \134, so a name holding a
 	// backslash followed by "134" arrives as \134134 and decodes once.
