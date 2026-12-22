@@ -46,6 +46,22 @@ func mountFixture(t *testing.T) (string, func(string) (entryLocation, bool)) {
 	return root, locate
 }
 
+// mountTableFixture models the same two mounts as mountFixture, but builds each
+// position the way mountRelative does on Linux and Windows: the mount table's
+// root field, "/" here for a mount of the export's own root, joined with the
+// position below the mount point.
+func mountTableFixture(t *testing.T) (string, func(string) (entryLocation, bool)) {
+	t.Helper()
+	root, locate := mountFixture(t)
+	return root, func(path string) (entryLocation, bool) {
+		loc, ok := locate(path)
+		if ok {
+			loc.rel = mountTablePosition("/", "/"+loc.rel)
+		}
+		return loc, ok
+	}
+}
+
 // withLocations replaces the location evidence and the weak classification, so
 // tests can model two mounts of one share without mounting anything.
 func withLocations(t *testing.T, weak func(string) bool, locate func(string) (entryLocation, bool)) {
@@ -138,6 +154,36 @@ func TestRemoveVerifiedTwoMountsKeepsSource(t *testing.T) {
 		t.Fatalf("RemoveVerified() error = %v; want %v", err, ErrContentMismatch)
 	}
 	assertContents(t, src, data)
+}
+
+// TestTwoMountsMountTableKeepsSource runs Move, Rename, and RemoveVerified with
+// positions in the mount table's form, as Linux and Windows build them: one
+// share exported at its root and at its photos folder, so "photos/a.jpg" through
+// one mount and "a.jpg" through the other name one file.
+func TestTwoMountsMountTableKeepsSource(t *testing.T) {
+	tests := []struct {
+		name string
+		run  func(src, dst string) error
+		want error
+	}{
+		{"Move", func(src, dst string) error { _, err := Move(src, dst); return err }, ErrSameFile},
+		{"Rename", func(src, dst string) error { _, err := Rename(src, dst); return err }, ErrSameFile},
+		{"RemoveVerified", func(src, dst string) error { return RemoveVerified(src, dst) }, ErrContentMismatch},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root, locate := mountTableFixture(t)
+			withLocations(t, bothWeak, locate)
+			data := []byte("only copy")
+			src := mountFile(t, root, "A", "photos/a.jpg", data)
+			dst := mountFile(t, root, "B", "a.jpg", data)
+
+			if err := tt.run(src, dst); !errors.Is(err, tt.want) {
+				t.Errorf("%s() error = %v; want %v", tt.name, err, tt.want)
+			}
+			assertContents(t, src, data)
+		})
+	}
 }
 
 func TestMoveDifferentFoldersTwoMountsDedups(t *testing.T) {

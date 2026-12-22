@@ -173,9 +173,14 @@ func positionSuffix(long, short string) bool {
 }
 
 // foldRel returns rel with every element folded for case and Unicode
-// normalization form.
+// normalization form. The result is a position relative to a filesystem's
+// root, so a leading separator is dropped: Linux joins the mount table's root
+// with the path below the mount point ("/photos/a.jpg"), Windows trims the
+// volume name and keeps the separator after it ("\photos\a.jpg"), and macOS
+// builds a relative path ("photos/a.jpg"), so all three reach positionSuffix
+// in one form.
 func foldRel(rel string) string {
-	elems := strings.Split(rel, string(filepath.Separator))
+	elems := strings.Split(strings.TrimLeft(rel, string(filepath.Separator)), string(filepath.Separator))
 	for i, elem := range elems {
 		elems[i] = foldName(elem)
 	}
