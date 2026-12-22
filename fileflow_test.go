@@ -1658,9 +1658,14 @@ func TestFindAvailableNameTS(t *testing.T) {
 		t.Fatalf("FindAvailableNameTS() second call error: %v, firstname: %v", err, newName)
 	}
 
-	// Verify the second name follows the timestamp pattern
-	if !tsPattern.MatchString(newName2) {
-		t.Errorf("FindAvailableNameTS() = %v; want timestamp suffix matching pattern %v", newName2, tsPattern)
+	// Verify the second name follows the timestamp pattern. When the platform's
+	// clock is too coarse to tell the two calls apart, the identical timestamp
+	// is already taken and the name gets the conflict counter instead: the
+	// first name with "-1", and nothing else, is accepted.
+	collided := strings.TrimSuffix(newName, ".txt") + "-1.txt"
+	if !tsPattern.MatchString(newName2) && newName2 != collided {
+		t.Errorf("FindAvailableNameTS() = %v; want timestamp suffix matching %v or %v",
+			newName2, tsPattern, collided)
 	}
 
 	// Test file without extension
@@ -2766,7 +2771,17 @@ func TestCopyVerifyCreatesMissingDirs(t *testing.T) {
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("copied content = %d bytes, %v; want %d bytes", len(got), err, len(payload))
 	}
-	if info, err := os.Stat(dst); err != nil || info.Mode().Perm() != 0640 {
-		t.Fatalf("copied mode = %v, %v; want 0640", info, err)
+	info, err := os.Stat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		// Windows reports only the read-only attribute, so the exact mode is
+		// unavailable; a writable source must not be published read-only.
+		if got := info.Mode().Perm(); got&0200 == 0 {
+			t.Fatalf("copied mode = %v; want a writable file", got)
+		}
+	} else if got := info.Mode().Perm(); got != 0640 {
+		t.Fatalf("copied mode = %v; want 0640", got)
 	}
 }

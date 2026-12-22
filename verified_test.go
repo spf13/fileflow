@@ -21,6 +21,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -120,6 +122,16 @@ func TestRemoveVerifiedEmptyFiles(t *testing.T) {
 	assertGone(t, src)
 }
 
+// setLaterModTime moves path's modification time a minute ahead, so that a
+// same-size rewrite within one clock tick is still a visible change.
+func setLaterModTime(t *testing.T, path string) {
+	t.Helper()
+	later := time.Now().Add(time.Minute)
+	if err := os.Chtimes(path, later, later); err != nil {
+		t.Fatalf("setting modification time: %v", err)
+	}
+}
+
 func TestRemoveVerifiedSourceDrift(t *testing.T) {
 	dir := t.TempDir()
 	src := verifiedFixture(t, dir, "original", []byte("aaaa"))
@@ -130,6 +142,7 @@ func TestRemoveVerifiedSourceDrift(t *testing.T) {
 		if err := os.WriteFile(src, []byte("bbbb"), 0644); err != nil {
 			t.Fatalf("mutating source: %v", err)
 		}
+		setLaterModTime(t, src)
 	})
 
 	if err := RemoveVerified(src, dst); !errors.Is(err, ErrContentMismatch) {
@@ -147,6 +160,7 @@ func TestRemoveVerifiedDestDrift(t *testing.T) {
 		if err := os.WriteFile(dst, []byte("bbbb"), 0644); err != nil {
 			t.Fatalf("mutating destination: %v", err)
 		}
+		setLaterModTime(t, dst)
 	})
 
 	if err := RemoveVerified(src, dst); !errors.Is(err, ErrContentMismatch) {
@@ -428,14 +442,19 @@ func TestVerifiedPrefixEdgeCases(t *testing.T) {
 		t.Errorf("VerifiedPrefix(src, nil) = %v; want ErrContentMismatch wrapping fs.ErrInvalid", err)
 	}
 
-	// Closed file returns ErrContentMismatch wrapping os.ErrClosed.
+	// Closed file returns ErrContentMismatch wrapping fs.ErrClosed, except on
+	// Windows, where a closed handle reports ERROR_INVALID_HANDLE untranslated.
 	closedFile, err := os.Open(dstPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = closedFile.Close()
-	if _, err := VerifiedPrefix(src, closedFile); !errors.Is(err, ErrContentMismatch) || !errors.Is(err, os.ErrClosed) {
-		t.Errorf("VerifiedPrefix(src, closed) = %v; want ErrContentMismatch wrapping os.ErrClosed", err)
+	closedErr := error(os.ErrClosed)
+	if runtime.GOOS == "windows" {
+		closedErr = syscall.Errno(6) // ERROR_INVALID_HANDLE
+	}
+	if _, err := VerifiedPrefix(src, closedFile); !errors.Is(err, ErrContentMismatch) || !errors.Is(err, closedErr) {
+		t.Errorf("VerifiedPrefix(src, closed) = %v; want ErrContentMismatch wrapping %v", err, closedErr)
 	}
 
 	// Non-regular directory file handle is rejected with ErrContentMismatch.
