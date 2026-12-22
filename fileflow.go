@@ -25,10 +25,20 @@ limitations under the License.
 // RemoveVerified deletes an original only after proving a distinct,
 // byte-identical copy exists and holds still; VerifyCopy, VerifiedPrefix and
 // SameSnapshot expose the same proof, and the deleteguard package helps a
-// repository enforce that no other delete path reaches an original. The lock
-// package provides unlink-safe cross-process advisory file locking.
+// repository enforce that no other delete path reaches an original.
+//
+// The lock package provides unlink-safe cross-process advisory file locking.
 // Unlike the standard library, FileFlow creates missing destination directories
 // by default; set Flow.NoCreateDirs to require existing directories instead.
+//
+// # Disks without a safe rename
+//
+// On a filesystem that has neither an atomic no-replace rename nor hard links
+// (exFAT, SMB, and the like), Move, Copy, and Rename to a new name fail by
+// default with ErrNoReplaceUnsupported; Copy has already written the whole
+// temporary file by then. RenameNoReplace is the bare primitive. Use
+// RenameReserved to rename there, and see its documentation for what a failure
+// leaves behind.
 package fileflow
 
 import (
@@ -69,6 +79,22 @@ var (
 	// read back with the source's digest. Nothing is published and the
 	// source is left intact.
 	ErrDigestMismatch = errors.New("copy verification failed: digest mismatch")
+
+	// ErrNoReplaceUnsupported reports that a rename was refused because the
+	// destination's filesystem has neither an atomic no-replace rename nor
+	// hard links, so nothing was changed. The underlying link error is
+	// wrapped and stays matchable with errors.Is. See "Disks without a safe
+	// rename" in the package documentation.
+	ErrNoReplaceUnsupported = errors.New("no-replace rename is not supported on this filesystem")
+
+	// ErrRenameUncertain reports that a rename failed after the destination
+	// name was, or may have been, created: the rename may or may not have
+	// been applied, or a failed request may have left an empty file at the
+	// destination. The system error is in the message but is not wrapped,
+	// because "exists" or "not found" here does not prove that nothing
+	// happened. The caller must look at both paths before removing or
+	// retrying anything; see RenameReserved.
+	ErrRenameUncertain = errors.New("rename outcome is unknown")
 )
 
 // testHookBeforeVerify, when non-nil, is called with the temporary file's
@@ -80,6 +106,10 @@ var testHookBeforeVerify func(tmpName string)
 // copyToTemp. It is set only by tests to exercise sync failures and to observe
 // the staging file; it runs after the source mode has been applied.
 var testHookCopySync func(*os.File) error
+
+// renamePublish is the no-replace rename publishWithRetry uses. It is a
+// variable only so tests can inject a rename outcome on every platform.
+var renamePublish = renameNoReplace
 
 // Digest is a SHA-256 content digest.
 type Digest [sha256.Size]byte
@@ -119,11 +149,14 @@ type Flow struct {
 	// library; see the package documentation.
 	NoCreateDirs bool
 
-	// AllowOverwriteFallback, when true, allows the Unix fallback from
-	// os.Link to os.Rename on filesystems that do not support hard links
-	// (e.g. FAT, SMB). When false (the default) the fallback is disabled
-	// and the link error is returned instead, preventing silent overwrite
-	// of a concurrently created destination.
+	// AllowOverwriteFallback, when true, publishes on filesystems that have
+	// neither an atomic no-replace rename nor hard links by reserving the
+	// destination name with an empty file and renaming over it. This can
+	// still overwrite another program's file; see RenameReserved for the
+	// window, the empty file, and what a failure means. An empty
+	// destination is then never treated as a duplicate, on any disk, so
+	// copying the same empty file again adds a numbered empty file each
+	// time.
 	AllowOverwriteFallback bool
 
 	// NoPreserveTimes, when true, leaves copied files with the times of the
@@ -307,6 +340,96 @@ func (e *ErrFailedMovingFile) Unwrap() error {
 	return e.Err
 }
 
+// RenameNoReplace renames src to dst and fails with an error satisfying
+// errors.Is(err, fs.ErrExist) if dst exists. It never replaces a file: it
+// makes no identical-file check, copies nothing, resolves no name conflict,
+// creates no directory, and never removes src because dst holds the same
+// bytes. On a filesystem with neither an atomic no-replace rename nor hard
+// links it fails with an error satisfying errors.Is(err,
+// ErrNoReplaceUnsupported) and changes nothing; use RenameReserved there.
+//
+// Where the rename works by link and remove, the link can succeed and the
+// remove fail: it then returns *ErrFailedRemovingOriginal and the file is there
+// under both names.
+func RenameNoReplace(src, dst string) error {
+	return renameNoReplace(src, dst, false)
+}
+
+// RenameReserved renames src to dst on a filesystem that has neither an atomic
+// no-replace rename nor hard links (exFAT, SMB, and the like), where nothing
+// can rename and refuse to replace at once. It creates dst as an empty file
+// with O_CREATE|O_EXCL, closes it, and renames src over it. A name taken before
+// the reservation is an ordinary fs.ErrExist and changes nothing; the window in
+// which another program's file can be lost shrinks to the moment between
+// creating the reservation and the rename. That moment is usually short, but on
+// a network share it can occasionally last over half a second, and the window
+// does not close: a program that renames onto, or writes over, the reserved
+// name can still have its file replaced, with no error.
+//
+// src must be a file on the same disk as dst. A missing source, or a source
+// that is a directory, is returned before anything is created, so no empty file
+// is left behind; a symlink is renamed as the link itself. A source on another
+// disk creates the empty file and then wraps ErrRenameUncertain.
+//
+// When creating dst fails, only a taken name (fs.ErrExist), a missing folder
+// (fs.ErrNotExist), and a denied permission (fs.ErrPermission) are returned as
+// they are; every other failure, including a directory at dst on Windows, wraps
+// ErrRenameUncertain. It never removes the empty file, on any path, because
+// another program may have replaced it and the filesystem cannot show whose file
+// it is.
+//
+// After ErrRenameUncertain a caller looks at both paths: if src is still there
+// with its contents, your file is safe; an empty dst is a leftover reservation,
+// and a dst with contents is not yours to touch. If src is gone, dst is the
+// file, so never delete it; if the disk is offline, touch nothing until both
+// paths can be read.
+//
+// A later Move or Rename with Flow.AllowOverwriteFallback off, the default, can
+// take a leftover empty file for a copy of an empty source and remove that
+// source.
+func RenameReserved(src, dst string) error {
+	return renameReserved(src, dst, os.Rename)
+}
+
+// reserveName creates the empty destination name and closes it. It is the
+// first half of renameReserved, split out so a test can stop a process
+// between the two.
+func reserveName(dst string) error {
+	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// renameReserved is RenameReserved with an injectable rename for tests.
+func renameReserved(src, dst string, rename func(string, string) error) error {
+	// Check the source before the reservation, so a missing source or a
+	// directory leaves no empty file behind.
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("renaming %q: %w", src, fs.ErrInvalid)
+	}
+	if err := reserveName(dst); err != nil {
+		// A taken name, a missing folder, or a denied permission is let
+		// through as it is; any other failure, including a close after the
+		// name was created, may have left the name behind.
+		if errors.Is(err, fs.ErrExist) || errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+			return err
+		}
+		return fmt.Errorf("%w: %v", ErrRenameUncertain, err)
+	}
+	if err := rename(src, dst); err != nil {
+		// The rename may have been applied, may not have been, or may have
+		// left the empty reservation in place.
+		return fmt.Errorf("%w: %v", ErrRenameUncertain, err)
+	}
+	return nil
+}
+
 // sameFile reports whether src and dst refer to the same underlying file,
 // even when the paths are spelled differently (e.g. "./a" vs "a", symlinks,
 // or case differences on case-insensitive filesystems). It reads device and
@@ -375,6 +498,12 @@ func (f *Flow) MoveResult(ctx context.Context, src, dst string) (Result, error) 
 
 	r, renamed, err := f.rename(ctx, src, dst, f.Verify)
 	if err != nil {
+		if errors.Is(err, ErrRenameUncertain) {
+			// The destination name was, or may have been, created: never
+			// copy or retry, which could publish under another name or
+			// remove the only copy.
+			return Result{}, err
+		}
 		if isCrossDeviceError(err) {
 			// If the file is on a different drive, copy it instead
 			return f.moveByCopy(ctx, src, dst)
@@ -400,6 +529,7 @@ type dstEntry struct {
 	regular bool
 	symlink bool
 	same    bool
+	size    int64
 }
 
 // resolveDst decides where an operation on src may write. It returns the
@@ -433,17 +563,24 @@ func (f *Flow) resolveDst(ctx context.Context, src, dst string, verify bool) (pa
 			return "", false, sum, fmt.Errorf("checking file identity: %w", err)
 		}
 		if same {
-			// Identical bytes are a reason to keep dst and drop src only if
-			// the two paths are shown to be different entries. Where inode
-			// numbers cannot show that (a share spelling one name two ways),
-			// removing src would remove the only copy.
-			if sameEntry(src, dst, d.same) {
-				return "", false, sum, ErrSameFile
+			// With AllowOverwriteFallback on, an empty destination is never a
+			// duplicate: it may be the empty file an interrupted reservation
+			// left behind. Treat the name as occupied. With the option off a
+			// later run can still take such a file for a copy of an empty
+			// source and remove that source.
+			if !(f.AllowOverwriteFallback && d.size == 0) {
+				// Identical bytes are a reason to keep dst and drop src only
+				// if the two paths are shown to be different entries. Where
+				// inode numbers cannot show that (a share spelling one name
+				// two ways), removing src would remove the only copy.
+				if sameEntry(src, dst, d.same) {
+					return "", false, sum, ErrSameFile
+				}
+				if h != nil {
+					h.Sum(sum[:0])
+				}
+				return dst, true, sum, nil
 			}
-			if h != nil {
-				h.Sum(sum[:0])
-			}
-			return dst, true, sum, nil
 		}
 	}
 	// dst holds different content, a directory, a dangling symlink, or a
@@ -505,18 +642,25 @@ func (f *Flow) publishWithRetry(
 			}
 		}
 
-		err = renameNoReplace(staged, path, f.AllowOverwriteFallback)
-		if err != nil && !f.NoCreateDirs && errors.Is(err, fs.ErrNotExist) {
+		err = renamePublish(staged, path, f.AllowOverwriteFallback)
+		if err != nil && !errors.Is(err, ErrRenameUncertain) && !f.NoCreateDirs && errors.Is(err, fs.ErrNotExist) {
 			// A FindAvailableName may route the conflict into a directory
 			// that does not exist yet. Create it and retry once, but only
 			// when the parent is what is missing: a vanished source or
-			// staging file does not get a retry loop.
+			// staging file does not get a retry loop. An uncertain outcome
+			// is never retried.
 			if dir := filepath.Dir(path); !taken(dir) {
 				if mkErr := f.makeDir(dir); mkErr != nil {
 					return Result{}, &ErrFailedMovingFile{Err: mkErr, Src: src, Dst: path}
 				}
-				err = renameNoReplace(staged, path, f.AllowOverwriteFallback)
+				err = renamePublish(staged, path, f.AllowOverwriteFallback)
 			}
+		}
+		if errors.Is(err, ErrRenameUncertain) {
+			// Whether or not the retry above ran, the destination name was,
+			// or may have been, created. The caller gets the source and the
+			// exact name used, never the staged temporary file.
+			return Result{}, &ErrFailedMovingFile{Err: err, Src: src, Dst: path}
 		}
 		if err == nil {
 			// The entry is published; syncing the parent is best-effort

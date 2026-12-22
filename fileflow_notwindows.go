@@ -4,6 +4,7 @@ package fileflow
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"syscall"
@@ -35,8 +36,8 @@ func removeTemp(path string) { _ = os.Remove(path) }
 // os.Rename on Unix overwrites silently. Where the kernel offers an atomic
 // no-replace rename (Linux renameat2, macOS renamex_np) it is used. Otherwise
 // this uses link+remove: link fails atomically with EEXIST if dst exists. On
-// filesystems without hard link support it falls back to a plain rename only
-// when allowOverwriteFallback is set, which is best-effort.
+// filesystems without hard link support it reports ErrNoReplaceUnsupported, or
+// with the fallback set reserves the name and renames over it.
 func renameNoReplace(src, dst string, allowOverwriteFallback bool) error {
 	if done, err := renameExclusive(src, dst); done {
 		return err
@@ -54,21 +55,24 @@ func renameLink(src, dst string, allowOverwriteFallback bool) error {
 		}
 		return nil
 	}
+	return renameLinkFailure(src, dst, err, allowOverwriteFallback)
+}
 
+// renameLinkFailure decides what a failed hard link means for a no-replace
+// publish. A taken name, a missing source, or a cross-device pair is returned
+// as it is. Where the filesystem has no hard links, the fallback either reports
+// ErrNoReplaceUnsupported and changes nothing (off) or reserves the name and
+// renames over it (on). Anything else is returned as it is.
+func renameLinkFailure(src, dst string, err error, allowOverwriteFallback bool) error {
 	if errors.Is(err, fs.ErrExist) || errors.Is(err, fs.ErrNotExist) || isCrossDeviceError(err) {
 		return err
 	}
-
-	// The filesystem likely doesn't support hard links (e.g. FAT, some
-	// network mounts). Only fall back to plain rename when explicitly
-	// allowed; otherwise return the link error to avoid silent overwrite.
 	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOTSUP) ||
 		errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EMLINK) {
 		if !allowOverwriteFallback {
-			return err
+			return fmt.Errorf("%w: %w", ErrNoReplaceUnsupported, err)
 		}
-		return os.Rename(src, dst)
+		return RenameReserved(src, dst)
 	}
-
 	return err
 }

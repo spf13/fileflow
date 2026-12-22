@@ -49,5 +49,5 @@ func lstatDst(src, path string) dstEntry {
 	if err != nil {
 		return dstEntry{exists: true, regular: true}
 	}
-	return dstEntry{exists: true, regular: true, same: dst.Dev == srcStat.Dev && dst.Ino == srcStat.Ino}
+	return dstEntry{exists: true, regular: true, same: dst.Dev == srcStat.Dev && dst.Ino == srcStat.Ino, size: dst.Size}
 }
