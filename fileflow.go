@@ -299,7 +299,9 @@ func (e *ErrFailedMovingFile) Unwrap() error {
 
 // sameFile reports whether src and dst refer to the same underlying file,
 // even when the paths are spelled differently (e.g. "./a" vs "a", symlinks,
-// or case differences on case-insensitive filesystems).
+// or case differences on case-insensitive filesystems). It reads device and
+// inode numbers, which a network filesystem may derive from names; sameEntry
+// adds the path comparison that covers that case.
 func sameFile(src, dst string) bool {
 	if src == dst {
 		return true
@@ -312,7 +314,7 @@ func sameFile(src, dst string) bool {
 	if err != nil {
 		return false
 	}
-	return os.SameFile(srcInfo, dstInfo)
+	return sameInodeFunc(srcInfo, dstInfo)
 }
 
 // Move tries to move a file atomically using rename if possible,
@@ -403,7 +405,7 @@ func (f *Flow) resolveDst(ctx context.Context, src, dst string, verify bool) (pa
 	// the identity check, and only a symlink at dst is resolved with Stat.
 	// A symlink is an occupied name for dedup unless it points back at src,
 	// so Move cannot delete src because a link points at a copy.
-	d := lstatDst(src, dst)
+	d := lstatDstFunc(src, dst)
 	if !d.exists {
 		// Missing or inaccessible: nothing to dedup against or name around.
 		return dst, false, sum, nil
@@ -421,6 +423,13 @@ func (f *Flow) resolveDst(ctx context.Context, src, dst string, verify bool) (pa
 			return "", false, sum, fmt.Errorf("checking file identity: %w", err)
 		}
 		if same {
+			// Identical bytes are a reason to keep dst and drop src only if
+			// the two paths are shown to be different entries. Where inode
+			// numbers cannot show that (a share spelling one name two ways),
+			// removing src would remove the only copy.
+			if sameEntry(src, dst, d.same) {
+				return "", false, sum, ErrSameFile
+			}
 			if h != nil {
 				h.Sum(sum[:0])
 			}
@@ -685,11 +694,12 @@ func compare(ctx context.Context, file1, file2 string, h hash.Hash) (bool, error
 	// that dirs have no content. The stats above only gate the check: they can
 	// go stale if a path is replaced between the stat and the open, so
 	// identity is confirmed on the open descriptions, which cannot be
-	// redirected.
-	if h == nil && ctx.Done() == nil && os.SameFile(f1Info, f2Info) {
+	// redirected. sameInodeFunc is the replacement seam for filesystems whose
+	// inode numbers differ for two spellings of one file.
+	if h == nil && ctx.Done() == nil && sameInodeFunc(f1Info, f2Info) {
 		o1, err1 := f1.Stat()
 		o2, err2 := f2.Stat()
-		if err1 == nil && err2 == nil && o1.Mode().IsRegular() && os.SameFile(o1, o2) {
+		if err1 == nil && err2 == nil && o1.Mode().IsRegular() && sameInodeFunc(o1, o2) {
 			return true, nil
 		}
 	}

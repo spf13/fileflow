@@ -17,7 +17,10 @@ import (
 //
 // Source symlinks and non-regular files are rejected with fs.ErrInvalid. A
 // destination symlink is replaced, not followed. Paths referring to the same file
-// return ErrSameFile. Atomic visibility depends on filesystem rename support;
+// return ErrSameFile. On a weak filesystem (a network share) a destination at
+// the same relative position on another share counts as the same file only when
+// its bytes match too, so a different file at that position is replaced rather
+// than refused. Atomic visibility depends on filesystem rename support;
 // Replace does not promise crash durability. Sync and close a staged source before
 // calling Replace when its durability matters.
 func Replace(src, dst string) (string, error) {
@@ -40,8 +43,20 @@ func (f *Flow) Replace(src, dst string) (string, error) {
 	if !isFilePath(dst) {
 		return "", &ErrFailedMovingFile{Err: fs.ErrInvalid, Src: src, Dst: dst}
 	}
-	if sameFileReplace(src, dst, info) {
-		return "", ErrSameFile
+	if match := sameFileReplace(src, dst, info); match.same {
+		if !match.cross {
+			return "", ErrSameFile
+		}
+		// The same position on two weak filesystems is only one file when the
+		// bytes match as well; otherwise Replace has a different file to
+		// overwrite, at the same relative path on another share.
+		identical, err := compare(context.Background(), src, dst, nil)
+		if err != nil {
+			return "", &ErrFailedMovingFile{Err: err, Src: src, Dst: dst}
+		}
+		if identical {
+			return "", ErrSameFile
+		}
 	}
 	if err := f.ensureDir(dst); err != nil {
 		return "", &ErrFailedMovingFile{Err: err, Src: src, Dst: dst}
@@ -70,15 +85,23 @@ func (f *Flow) Replace(src, dst string) (string, error) {
 	return dst, nil
 }
 
-// sameFileReplace reports whether src and dst refer to the same file without
-// following a symlink at dst. srcInfo is the Lstat of src.
-func sameFileReplace(src, dst string, srcInfo os.FileInfo) bool {
+// sameFileReplace reports how dst relates to src for Replace. srcInfo is the
+// Lstat of src.
+//
+// A symlink at dst is its own directory entry, located by its parent folder and
+// its own name, never by the file it points at: replacing the link removes the
+// link, not the source, so it is never the same entry as the regular source
+// file it may point to. Replace replaces it, as it always has.
+func sameFileReplace(src, dst string, srcInfo os.FileInfo) entryMatch {
 	if src == dst {
-		return true
+		return entryMatch{same: true}
 	}
 	dstInfo, err := os.Lstat(dst)
 	if err != nil {
-		return false
+		return entryMatch{}
 	}
-	return os.SameFile(srcInfo, dstInfo)
+	if dstInfo.Mode()&fs.ModeSymlink != 0 {
+		return entryMatch{}
+	}
+	return entryMatchOf(src, dst, sameInodeFunc(srcInfo, dstInfo))
 }

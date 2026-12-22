@@ -153,3 +153,89 @@ func assertContent(t *testing.T, path, want string) {
 		t.Fatalf("%s = %q, %v; want %q", path, got, err, want)
 	}
 }
+
+// TestNormalizationSpellingsStayDistinct guards the Linux case: an NFC and an
+// NFD name are two real files, so one may be deduplicated against the other
+// when the bytes match. Only a share-like filesystem that identifies the two
+// spellings as one file must refuse.
+func TestNormalizationSpellingsStayDistinct(t *testing.T) {
+	dir := t.TempDir()
+	composed := filepath.Join(dir, "caf\u00e9.txt")
+	decomposed := filepath.Join(dir, "cafe\u0301.txt")
+	data := []byte("two real files")
+	for _, p := range []string{composed, decomposed} {
+		if err := os.WriteFile(p, data, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, err := os.Lstat(composed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.Lstat(decomposed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(a, b) {
+		t.Skip("filesystem identifies the two spellings as one file")
+	}
+
+	final, err := Move(composed, decomposed)
+	if err != nil {
+		t.Fatalf("Move() error = %v; want nil", err)
+	}
+	if final != decomposed {
+		t.Errorf("Move() = %q; want %q", final, decomposed)
+	}
+	assertGone(t, composed)
+	assertContents(t, decomposed, data)
+}
+
+func TestDeepestMount(t *testing.T) {
+	// A bind mount of /tmp/x/one at /tmp/x/two: the mount's root field carries
+	// the position of the bind source within its filesystem.
+	mountinfo := []byte(
+		"100 1 0:50 / / rw - overlay overlay rw\n" +
+			"200 100 252:6 /tmp/x/one /tmp/x/two rw - ext4 /dev/sdb rw\n" +
+			"300 100 252:7 /dir\\040with\\040space /mnt/space rw - ext4 /dev/sdc rw\n" +
+			"400 100 252:8 /base /mnt/stack rw - ext4 /dev/sdd rw\n" +
+			"500 400 252:9 /top /mnt/stack rw - ext4 /dev/sde rw\n" +
+			"600 100 252:10 /back\\134slash /mnt/bs rw - ext4 /dev/sdf rw\n")
+
+	tests := []struct {
+		path, point, root string
+	}{
+		{"/tmp/x/one/f.txt", "/", "/"},
+		{"/tmp/x/two/f.txt", "/tmp/x/two", "/tmp/x/one"},
+		{"/mnt/space/f.txt", "/mnt/space", "/dir with space"},
+		// Stacked mounts at one point: the last line is the top.
+		{"/mnt/stack/f.txt", "/mnt/stack", "/top"},
+		{"/mnt/bs/f.txt", "/mnt/bs", `/back\slash`},
+	}
+	for _, tt := range tests {
+		point, root, ok := deepestMount(tt.path, mountinfo)
+		if !ok || point != tt.point || root != tt.root {
+			t.Errorf("deepestMount(%q) = %q, %q, %v; want %q, %q, true",
+				tt.path, point, root, ok, tt.point, tt.root)
+		}
+	}
+	if _, _, ok := deepestMount("/nowhere/f", []byte("garbage\n")); ok {
+		t.Error("deepestMount matched a malformed table")
+	}
+}
+
+func TestUnescapeMount(t *testing.T) {
+	// One pass: the kernel escapes a backslash as \134, so a name holding a
+	// backslash followed by "134" arrives as \134134 and decodes once.
+	tests := map[string]string{
+		"/mnt/plain":            "/mnt/plain",
+		`/dir\040with\040space`: "/dir with space",
+		`/back\134slash`:        `/back\slash`,
+		`/lit\134134x`:          `/lit\134x`,
+	}
+	for in, want := range tests {
+		if got := unescapeMount(in); got != want {
+			t.Errorf("unescapeMount(%q) = %q; want %q", in, got, want)
+		}
+	}
+}

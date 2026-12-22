@@ -53,8 +53,9 @@ var (
 // VerifyCopy returns nil only when src and dest are separate regular files,
 // neither a symlink, holding exactly the same bytes, and neither changed while
 // being read. On any error the caller must keep src: a same-size rewrite
-// inside the filesystem's timestamp granularity, or two mounts of one share,
-// cannot be detected here.
+// inside the filesystem's timestamp granularity cannot be detected here. A
+// destination that is the source itself, including through two mounts of one
+// share, is refused.
 func VerifyCopy(src, dest string) error {
 	_, _, err := proveCopyFunc(src, dest)
 	return err
@@ -78,8 +79,10 @@ func proveCopy(src, dest string) (srcInfo, destInfo os.FileInfo, err error) {
 	}
 	defer func() { _ = destFile.Close() }()
 
-	// A hard link to the source is not a second copy.
-	if os.SameFile(srcInfo, destInfo) {
+	// A hard link to the source is not a second copy, and neither is a second
+	// spelling of its name on a filesystem whose inode numbers are derived
+	// from names: deleting src would then delete the only copy.
+	if sameEntry(src, dest, sameInodeFunc(srcInfo, destInfo)) {
 		return nil, nil, fmt.Errorf("%w: %s is the same file as %s", ErrContentMismatch, dest, src)
 	}
 	if srcInfo.Size() != destInfo.Size() {
@@ -157,6 +160,10 @@ func SameSnapshot(a, b os.FileInfo) bool {
 // ErrContentMismatch (a failed proof) or ErrNotRemoved (the filesystem refused
 // a proven delete).
 //
+// Destinations are compared with the source across two mounts of one share by
+// position, so the same file through both is refused; two destinations at one
+// position on two shares stay separate copies.
+//
 // Use it where deleting the original is only safe once a copy is known good:
 // RemoveVerified turns that premise into a checked precondition instead of a
 // convention.
@@ -175,8 +182,11 @@ func RemoveVerified(src string, dests ...string) error {
 			return fmt.Errorf("%w: %s changed during verification", ErrContentMismatch, src)
 		}
 		srcInfo = s
-		for _, earlier := range destInfos[:i] {
-			if os.SameFile(earlier, d) {
+		for j, earlier := range destInfos[:i] {
+			// Two destinations that locate to one entry are one copy, but a
+			// position that only matches across two shares is accepted: two
+			// backups at one relative path on two shares are separate files.
+			if m := entryMatchOf(dests[j], dest, sameInodeFunc(earlier, d)); m.same && !m.cross {
 				return fmt.Errorf("%w: %s is not a separate copy", ErrContentMismatch, dest)
 			}
 		}
@@ -232,7 +242,19 @@ func VerifiedPrefix(src, dest *os.File) (int64, error) {
 	if !destInfo.Mode().IsRegular() {
 		return 0, fmt.Errorf("%w: %s is not a regular file", ErrContentMismatch, dest.Name())
 	}
-	if os.SameFile(srcInfo, destInfo) {
+	// These are open handles, so a name can be a symlink to the other file and
+	// carry an unrelated last element. Resolve the names as every path is
+	// resolved before comparing, and refuse a weak-filesystem name that cannot
+	// be resolved.
+	srcName, ok := resolvedName(src.Name())
+	if !ok {
+		return 0, fmt.Errorf("%w: %s cannot be located", ErrContentMismatch, src.Name())
+	}
+	destName, ok := resolvedName(dest.Name())
+	if !ok {
+		return 0, fmt.Errorf("%w: %s cannot be located", ErrContentMismatch, dest.Name())
+	}
+	if sameEntry(srcName, destName, sameInodeFunc(srcInfo, destInfo)) {
 		return 0, fmt.Errorf("%w: %s is the same file as %s", ErrContentMismatch, dest.Name(), src.Name())
 	}
 	n := destInfo.Size()
