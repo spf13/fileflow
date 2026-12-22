@@ -14,13 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package deleteguard structurally enforces that file deletion in a Go
-// repository is deliberate: every use of a delete function (by default
-// os.Remove, os.RemoveAll, syscall.Unlink and the golang.org/x/sys delete
-// entry points) must sit in a file and function
-// that the caller has explicitly allowed. A use is a call or a bare reference,
-// so aliasing the function (var rm = os.Remove) is caught too, and a
-// package-level function literal is attributed to the variable that holds it.
+// Package deleteguard fails a test on any use of a listed delete function
+// outside an allowlist. By default the list is os.Remove, os.RemoveAll,
+// syscall.Unlink and the golang.org/x/sys delete entry points; every use must
+// sit in a file and function that the caller has explicitly allowed. It does
+// not see other ways to lose a file, such as os.Root.Remove, os.Truncate or an
+// overwriting os.Rename. A use is a call or a bare reference, so aliasing the
+// function (var rm = os.Remove) is caught too, and a package-level function
+// literal is attributed to the variable that holds it.
 // It parses sources with go/ast, so it lives in its own package: importing
 // fileflow alone never links the Go parser into a binary.
 //

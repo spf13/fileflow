@@ -53,9 +53,15 @@ var (
 // VerifyCopy returns nil only when src and dest are separate regular files,
 // neither a symlink, holding exactly the same bytes, and neither changed while
 // being read. On any error the caller must keep src: a same-size rewrite
-// inside the filesystem's timestamp granularity cannot be detected here. A
-// destination that is the source itself, including through two mounts of one
-// share, is refused.
+// inside the filesystem's timestamp granularity cannot be detected here.
+//
+// A dest recognized as src itself is refused, including through two mounts of
+// one share. A separate file at the same relative path on another share is
+// refused too, because the two cases look the same. Not recognized: a share
+// mounted on the machine that serves it, links or aliases on the server, and
+// two mounts of one share on a filesystem or system FileFlow does not know. It
+// knows SMB, CIFS, NFS, FUSE, AFS and 9p on Linux, and network filesystems on
+// macOS; on Windows it relies on the file IDs the server reports.
 func VerifyCopy(src, dest string) error {
 	_, _, err := proveCopyFunc(src, dest)
 	return err
@@ -153,12 +159,17 @@ func SameSnapshot(a, b os.FileInfo) bool {
 	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
-// RemoveVerified deletes src only after proving every dest is a distinct,
-// regular, byte-identical copy, then confirming that no path changed since
-// that proof. Handles are closed before the delete because Windows cannot
-// remove an open file. On any error src is kept and the error matches
-// ErrContentMismatch (a failed proof) or ErrNotRemoved (the filesystem refused
-// a proven delete).
+// RemoveVerified deletes src only after comparing every byte with each dest,
+// each a separate regular file, and checking just before the delete that no
+// file's identity, size or modification time changed. A write after that check,
+// or a same-size rewrite that leaves the modification time unchanged, is not
+// detected. It does not sync the copies, and reads may come from cache, so it
+// does not prove the bytes are on disk. It cannot detect that src and a dest
+// are one file when one path is local and the other goes through a share served
+// by the same machine. Handles are closed before the delete because Windows
+// cannot remove an open file. On any error src is kept and the
+// error matches ErrContentMismatch (a failed proof) or ErrNotRemoved (the
+// filesystem refused a proven delete).
 //
 // Destinations are compared with the source across two mounts of one share by
 // position, so the same file through both is refused; two destinations at one

@@ -14,12 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package lock provides unlink-safe cross-process advisory file locking.
+// Package lock provides cross-process advisory file locking.
 //
 // Acquire and TryAcquire obtain an exclusive advisory lock on a regular file
 // using flock(2) on Unix and LockFileEx on Windows. Because every acquisition
 // opens a fresh file descriptor or handle, locks also provide mutual exclusion
 // across goroutines within the same process.
+//
+// Never delete the lockfile while anyone may be using it. This package never
+// does. On Unix, deleting a held lockfile lets a second process take the lock.
 //
 // # Why Lockfiles Are Never Unlinked
 //

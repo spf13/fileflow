@@ -25,6 +25,11 @@ import (
 // than refused. Atomic visibility depends on filesystem rename support;
 // Replace does not promise crash durability. Sync and close a staged source before
 // calling Replace when its durability matters.
+//
+// A copy carries content, permission mode and, where the filesystem allows,
+// modification and access times. Nothing else is copied: extended attributes,
+// ACLs, ownership, creation time and alternate data streams are lost when Move
+// or Replace crosses filesystems.
 func Replace(src, dst string) (string, error) {
 	var f Flow
 	return f.Replace(src, dst)

@@ -36,8 +36,9 @@ import (
 // On success the copy and its folder are synced, and dst was read back and
 // matched the SHA-256 of what was read from src. The read bypasses the cache on
 // macOS only. Permissions are copied; times are copied where the disk allows,
-// unless NoPreserveTimes is set. DirMode, NoCreateDirs, NoPreserveTimes and
-// Progress apply; other Flow settings do not.
+// unless NoPreserveTimes is set. [Copy] says what else a copy does not carry.
+// DirMode, NoCreateDirs, NoPreserveTimes and Progress apply; other Flow
+// settings do not.
 //
 // To move a file, call CopyExclusive and then RemoveVerified. RemoveVerified
 // does not sync, so if the program stopped before CopyExclusive returned, sync

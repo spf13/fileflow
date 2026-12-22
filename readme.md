@@ -8,7 +8,7 @@
   </a>
 </p>
 
-<p align="center">Atomic, no-overwrite file moves, copies, and replacements that never silently lose data.</p>
+<p align="center">File moves and copies that keep existing files, and atomic replacement when you ask for it.</p>
 
 <p align="center">
   <a href="https://fileflow.spf13.com">Website</a> ·
@@ -61,12 +61,12 @@ func main() {
 | Destination paths | Missing parent directories are created (`DirMode`, default `0755`); any existing entry counts as occupied |
 | `Replace` | Publishes at exactly `dst` by rename, staging a synced copy in the destination directory across filesystems |
 | `ReplaceBytes`, `ReplaceFunc` | Write or stream content through a `0600` staging file, chmod-ed to `perm` before the rename |
-| `RemoveVerified` | Deletes an original only after proving a distinct, byte-identical copy exists and neither path changed since |
+| `RemoveVerified` | Deletes an original only after comparing every byte with each copy and checking that nothing changed just before the delete |
 | `Flow.Verify` | SHA-256 verification of the synced copy before anything is published |
 | `Flow.CopyExclusive` | Writes exactly the named file on a disk with no safe rename, then reads it back past the cache on macOS and compares size and digest |
 | Custom naming | `FindAvailableNameInc` (default), `Cont`, `Auto`, `TS`, or your own `func(string) (string, error)` |
-| `deleteguard` | Parses a repository with `go/ast` and fails a test on any delete call outside an explicit allowlist |
-| `lock` | Cross-process advisory locks (`flock`, `LockFileEx`) whose lockfile is never unlinked on unlock |
+| `deleteguard` | Fails a test on any use of a listed delete function outside an allowlist |
+| `lock` | Cross-process advisory locks (`flock`, `LockFileEx`) that never delete the lockfile |
 
 ### OS primitives behind the no-overwrite guarantee
 
@@ -90,7 +90,7 @@ Across filesystems, `src` is checked before the copy is published and again befo
 
 ## Usage
 ### Move
-Moves a file from src to dst and returns the final destination path, which may differ from dst after conflict resolution. Move uses an atomic rename when possible and falls back to copy and delete across filesystems or drives, including on Windows. If src and dst refer to the same file through different paths, Move returns `ErrSameFile` rather than risking data loss. That includes one file whose name is spelled two ways on a network share, where the client may report a different inode number for each spelling, and one folder reached by two prefixes that are not symlinks (a bind mount, or the data volume path of a mount on macOS): a source is removed only once the two paths are shown to be different entries. On a case-sensitive share, two real files whose names fold to one name (case, case folding such as ß and SS, or accent form) cannot be shown to be separate entries, so both are kept. Two mounts of one share are recognized as one tree by position: a file seen through both, including a mount that exposes a subfolder of the other, is the same file, while identical files at the same relative path on two different shares are both kept with `ErrSameFile`. Two cases are not detected: a share mounted on the machine that serves it, where one path is local and the other goes through the share, and links or aliases on the server that give one file two unrelated paths. The cases that comparison cannot settle are listed under [Proof-gated deletion](#proof-gated-deletion).
+Moves a file from src to dst and returns the final destination path, which may differ from dst after conflict resolution. Move uses an atomic rename when possible and falls back to copy and delete across filesystems or drives, including on Windows. If src and dst refer to the same file through different paths, Move returns `ErrSameFile` rather than risking data loss. That includes one file whose name is spelled two ways on a network share, where the client may report a different inode number for each spelling, and one folder reached by two prefixes that are not symlinks (a bind mount, or the data volume path of a mount on macOS): a source is removed only once the two paths are shown to be different entries. On a case-sensitive share, two real files whose names fold to one name (case, case folding such as ß and SS, or accent form) cannot be shown to be separate entries, so both are kept. Two mounts of one share are recognized as one tree by position: a file seen through both, including a mount that exposes a subfolder of the other, is the same file, while identical files at the same relative path on two different shares are both kept with `ErrSameFile`. The cases that comparison cannot settle are listed under [Proof-gated deletion](#proof-gated-deletion). Across filesystems the source is checked before the copy is published and again before it is deleted; see [Safety guarantees](#safety-guarantees).
 
 ```go
 finalPath, err := fileflow.Move("source.txt", "destination.txt")
@@ -111,7 +111,7 @@ fmt.Println("File renamed to:", destination)
 ```
 
 ### Copy
-Copies src to dst and returns the final destination path, which may differ from dst after conflict resolution. If dst exists with different content, the returned path contains the conflict suffix. If dst is identical, Copy is a no-op and returns dst. Missing destination directories are created automatically.
+Copies src to dst and returns the final destination path, which may differ from dst after conflict resolution. If dst exists with different content, the returned path contains the conflict suffix. If dst is identical, Copy is a no-op and returns dst. Missing destination directories are created automatically. A copy carries content, permission mode and, where the filesystem allows, modification and access times. Nothing else is copied: extended attributes, ACLs, ownership, creation time and alternate data streams are lost when Move or Replace crosses filesystems.
 
 ```go
 finalPath, err := fileflow.Copy("source.txt", "backup/source.txt")
@@ -163,7 +163,7 @@ journal(r.Path, r.Digest.String())
 ```
 
 ### Proof-gated deletion
-Deleting an original is only safe once a copy is known good. `VerifyCopy` proves that one path is a distinct, regular, byte-identical copy of another; `RemoveVerified` turns that proof into a precondition and deletes the original only when every destination passes and no path changed since the proof.
+Deleting an original is only safe once a copy is known good. `VerifyCopy` proves that one path is a distinct, regular, byte-identical copy of another; `RemoveVerified` turns that proof into a precondition: it deletes the original only after comparing every byte with each destination, each a separate regular file, and checking just before the delete that no file's identity, size or modification time changed. A write after that check, or a same-size rewrite that leaves the modification time unchanged, is not detected. It does not sync the copies, and reads may come from cache, so it does not prove the bytes are on disk.
 
 ```go
 if err := fileflow.RemoveVerified("/mnt/card/IMG_0001.CR3", "photos/IMG_0001.CR3", "backup/IMG_0001.CR3"); err != nil {
@@ -175,10 +175,10 @@ if err := fileflow.RemoveVerified("/mnt/card/IMG_0001.CR3", "photos/IMG_0001.CR3
 
 The proof requires separate files: two names for one file (including a hard link) or a symlink are rejected as copies, and duplicate destinations are rejected. Content is compared in full, and both endpoints are re-stat-ed afterwards; a size or modification-time change during or after the compare fails the proof. Handles are closed before the delete, because Windows cannot remove an open file. On any error the original is untouched.
 
-A same-size rewrite inside the filesystem's timestamp granularity cannot be detected: proof is only as fine-grained as the filesystem's metadata. Two cases are also beyond it: a share mounted on the machine that serves it (one local path and one share path to one file), and links or aliases on the server that give one file two unrelated paths. `VerifiedPrefix(src, dst *os.File)` returns `dst`'s size after proving that all of `dst` is the start of `src`, the check a resumable partial copy needs; `SameSnapshot(a, b os.FileInfo)` reports whether two stats describe one file at one size and modification time.
+A same-size rewrite inside the filesystem's timestamp granularity cannot be detected: proof is only as fine-grained as the filesystem's metadata. Some cases are beyond that comparison: a share mounted on the machine that serves it, links or aliases on the server, and two mounts of one share on a filesystem or system FileFlow does not know. FileFlow knows SMB, CIFS, NFS, FUSE, AFS and 9p on Linux, and network filesystems on macOS; on Windows it relies on the file IDs the server reports. A destination recognized as the source itself is refused, including through two mounts of one share; a separate file at the same relative path on another share is refused too, because the two cases look the same. `VerifiedPrefix(src, dst *os.File)` returns `dst`'s size after proving that all of `dst` is the start of `src`, the check a resumable partial copy needs; `SameSnapshot(a, b os.FileInfo)` reports whether two stats describe one file at one size and modification time.
 
 ### Delete-path guard
-`github.com/spf13/fileflow/deleteguard` is a testing helper for any Go repository: it parses sources with `go/ast` and fails on calls to delete functions outside an explicit allowlist. It is a separate package, so importing `fileflow` never links the Go parser into a binary.
+`github.com/spf13/fileflow/deleteguard` fails a test on any use of a listed delete function outside an allowlist. It does not see other ways to lose a file, such as `os.Root.Remove`, `os.Truncate` or an overwriting `os.Rename`. It is a separate package, so importing `fileflow` never links the Go parser into a binary.
 
 ```go
 import "github.com/spf13/fileflow/deleteguard"
@@ -197,8 +197,8 @@ func TestDeletesAreProofGated(t *testing.T) {
 
 The guard checks `os.Remove`, `os.RemoveAll`, `syscall.Unlink` and the `golang.org/x/sys` delete entry points (`unix.Unlink`, `unix.Unlinkat`, `windows.DeleteFile`, `windows.RemoveDirectory`) by default; `Config.Rules` replaces that set. References are resolved through each file's imports, so aliased imports and aliased functions (`var rm = os.Remove`) are caught, and a package-level function literal is attributed to the variable that holds it. A method named `Remove` on an unrelated value, the `delete` builtin, and `_test.go` files (unless `Config.IncludeTests` is set) are not. A function may opt in with `//deleteguard:allow <reason>` in its doc comment or body, and a package doc comment with that directive covers the whole file. Violations report `file:line:column`, the enclosing function, and the offending reference.
 
-### Unlink-safe file locking
-`github.com/spf13/fileflow/lock` provides cross-process (and in-process) exclusive advisory file locking using `flock(2)` on Unix and `LockFileEx` on Windows.
+### File locking
+`github.com/spf13/fileflow/lock` provides cross-process exclusive advisory file locking using `flock(2)` on Unix and `LockFileEx` on Windows. Never delete the lockfile while anyone may be using it. This package never does. On Unix, deleting a held lockfile lets a second process take the lock.
 
 ```go
 import "github.com/spf13/fileflow/lock"
@@ -249,7 +249,7 @@ err := flow.ReplaceFunc("config.toml", 0640, func(w io.Writer) error {
 })
 ```
 
-The content goes to a temporary file created with mode `0600` in `dst`'s directory, is chmod-ed to `perm`, synced, closed, and only then renamed onto `dst`, so a crash after the sync cannot publish the staging mode; the directory is synced once the rename succeeds (a no-op on Windows). The destination therefore never exists with the staging mode or partial content, and an interrupted write leaves the old file intact with no staging file left behind. Errors wrap the underlying cause for `errors.Is`. If `dst` is a symlink, the link itself is replaced and its target is untouched. On Windows the rename overwrites an existing file (`MoveFileEx` with `MOVEFILE_REPLACE_EXISTING`) and `perm` only controls the read-only attribute; an existing destination that is read-only or open without delete sharing makes the replace fail with the destination untouched. `Flow.ReplaceBytes` and `Flow.ReplaceFunc` respect `DirMode` and `NoCreateDirs`.
+The content goes to a temporary file created with mode `0600` in `dst`'s directory, is chmod-ed to `perm`, synced, closed, and only then renamed onto `dst`, so a crash after the sync cannot publish the staging mode; the directory is synced once the rename succeeds (a no-op on Windows). The destination therefore never exists with the staging mode or partial content, and an interrupted write leaves the old file intact. On an error the staging file is removed. If the process is killed or the machine stops before the rename, dst is unchanged and a `.fileflow-*` file can stay in its directory. Errors wrap the underlying cause for `errors.Is`. If `dst` is a symlink, the link itself is replaced and its target is untouched. On Windows the rename overwrites an existing file (`MoveFileEx` with `MOVEFILE_REPLACE_EXISTING`) and `perm` only controls the read-only attribute; an existing destination that is read-only or open without delete sharing makes the replace fail with the destination untouched. `Flow.ReplaceBytes` and `Flow.ReplaceFunc` respect `DirMode` and `NoCreateDirs`.
 
 ### Exists
 Reports whether an accessible entry other than a directory exists at the specified path, following symlinks. It returns false for directories, missing paths, and dangling symlinks.
@@ -381,6 +381,8 @@ The package exposes sentinel errors for `errors.Is`:
 * `ErrDigestMismatch`: With `Flow.Verify`, the synced copy did not read back with the source's SHA-256 digest. Nothing was published and the source is intact. `CopyExclusive` returns it too and leaves `dst` in place.
 * `ErrContentMismatch`: A destination was not a distinct, regular, unchanged, byte-identical copy, or a path changed while being proven, or it cannot be shown to be a separate entry from the source (including the same file through two mounts of one share). The original is kept.
 * `ErrNotRemoved`: A source was fully proven, but the filesystem refused to delete it.
+* `ErrNoReplaceUnsupported`: A rename was refused because the destination's filesystem has neither an atomic no-replace rename nor hard links. Nothing was changed. The underlying link error stays matchable.
+* `ErrRenameUncertain`: A rename failed after the destination name was, or may have been, created. It may or may not have been applied, and an empty file may be left at the destination. Look at both paths before removing or retrying anything. The system error is in the message but is not wrapped.
 
 It also exposes structured errors for `errors.As`; both unwrap their underlying cause:
 

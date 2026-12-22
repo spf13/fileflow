@@ -22,12 +22,10 @@ limitations under the License.
 // the source are deduplicated rather than rewritten. Replace is the explicit
 // opt-in operation for atomically overwriting an exact destination path;
 // ReplaceBytes and ReplaceFunc do the same for content you already hold.
-// RemoveVerified deletes an original only after proving a distinct,
-// byte-identical copy exists and holds still; VerifyCopy, VerifiedPrefix and
-// SameSnapshot expose the same proof, and the deleteguard package helps a
-// repository enforce that no other delete path reaches an original.
+// RemoveVerified deletes an original only after comparing it with its copies;
+// the deleteguard package fails a test on delete calls outside an allowlist.
 //
-// The lock package provides unlink-safe cross-process advisory file locking.
+// The lock package provides cross-process advisory file locking.
 // Unlike the standard library, FileFlow creates missing destination directories
 // by default; set Flow.NoCreateDirs to require existing directories instead.
 //
@@ -490,6 +488,11 @@ func sameFile(src, dst string) bool {
 // as it is; src's mode, times and other metadata are lost. If src changed
 // after the comparison, it is kept and dst is returned with an
 // *ErrFailedRemovingOriginal.
+//
+// A copy carries content, permission mode and, where the filesystem allows,
+// modification and access times. Nothing else is copied: extended attributes,
+// ACLs, ownership, creation time and alternate data streams are lost when Move
+// or Replace crosses filesystems.
 func Move(src, dst string) (string, error) {
 	var f Flow
 	return f.Move(src, dst)
@@ -503,7 +506,8 @@ func MoveContext(ctx context.Context, src, dst string) (string, error) {
 
 // Move tries to move a file atomically using rename if possible,
 // falling back to copy+delete if files are on different filesystems.
-// Conflicts are handled as in Rename.
+// Conflicts are handled as in Rename. A source that changed during the move is
+// kept, as described at [Move].
 func (f *Flow) Move(src, dst string) (string, error) {
 	return f.MoveContext(context.Background(), src, dst)
 }
@@ -513,7 +517,8 @@ func (f *Flow) Move(src, dst string) (string, error) {
 // comparing against an existing destination; src is left intact. The rename
 // itself is not interrupted. Across filesystems the copy is
 // cancelled between chunks and its temporary file removed, leaving src
-// intact. Once the destination is published, ctx is no longer checked.
+// intact. Once the destination is published, ctx is no longer checked. A source
+// that changed during the move is kept, as described at [Move].
 func (f *Flow) MoveContext(ctx context.Context, src, dst string) (string, error) {
 	r, err := f.MoveResult(ctx, src, dst)
 	return r.Path, err
@@ -1065,6 +1070,11 @@ func CopyContext(ctx context.Context, src, dst string) (string, error) {
 // when a naming conflict was resolved. On error it returns an empty path.
 // The final rename never replaces an existing file: if a concurrent writer
 // claims the chosen name, Copy re-resolves and retries.
+//
+// A copy carries content, permission mode and, where the filesystem allows,
+// modification and access times. Nothing else is copied: extended attributes,
+// ACLs, ownership, creation time and alternate data streams are lost when Move
+// or Replace crosses filesystems.
 func (f *Flow) Copy(src, dst string) (string, error) {
 	return f.CopyContext(context.Background(), src, dst)
 }

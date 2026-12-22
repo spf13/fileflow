@@ -38,8 +38,9 @@ var testHookReplaceSyncDir func(dir string) error
 // attribute.
 //
 // Missing parent directories are created according to [Flow.NoCreateDirs] and
-// [Flow.DirMode]. The temporary file is removed on any failure, and dst is left
-// untouched unless the rename itself succeeded. Errors wrap the underlying
+// [Flow.DirMode]. On an error the staging file is removed. If the process is
+// killed or the machine stops before the rename, dst is unchanged and a
+// .fileflow-* file can stay in its directory. Errors wrap the underlying
 // cause, so errors.Is(err, fs.ErrPermission) and friends work. A failure to sync
 // the directory after a successful rename returns an error even though the new
 // content is already published.
@@ -59,7 +60,9 @@ func (f *Flow) ReplaceBytes(dst string, data []byte, perm fs.FileMode) error {
 // ReplaceFunc writes to dst with the semantics of [ReplaceBytes], streaming the
 // content through write instead of holding it in memory. write is called once
 // with the staging file; an error from it aborts the replacement and leaves dst
-// untouched.
+// untouched. On an error the staging file is removed; if the process is killed
+// or the machine stops before the rename, dst is unchanged and a .fileflow-*
+// file can stay in its directory.
 func ReplaceFunc(dst string, perm fs.FileMode, write func(io.Writer) error) error {
 	var f Flow
 	return f.ReplaceFunc(dst, perm, write)
