@@ -211,10 +211,10 @@ func RemoveVerified(src string, dests ...string) error {
 func requireSamePath(path string, proven os.FileInfo) error {
 	now, err := os.Lstat(path)
 	if err != nil {
-		return fmt.Errorf("%w: %s changed after verification: %w", ErrContentMismatch, path, err)
+		return fmt.Errorf("%w: %s changed after it was read: %w", ErrContentMismatch, path, err)
 	}
 	if !now.Mode().IsRegular() || !SameSnapshot(proven, now) {
-		return fmt.Errorf("%w: %s changed after verification", ErrContentMismatch, path)
+		return fmt.Errorf("%w: %s changed after it was read", ErrContentMismatch, path)
 	}
 	return nil
 }

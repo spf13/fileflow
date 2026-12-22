@@ -124,6 +124,16 @@ var testHookExclusiveBeforeMakeDir func(dst string)
 // hashes during the read-back, so a test can observe its read requests.
 var testHookExclusiveReadBack func(io.Reader) io.Reader
 
+// testHookAfterStaging, when non-nil, is called with the source path and the
+// staging file's path once the copy is staged, before the source is checked
+// again. Tests use it to change the source in between.
+var testHookAfterStaging func(src, tmpName string)
+
+// testHookBeforeRemove, when non-nil, is called with the source path in the
+// removal step, before the final check and the delete. Tests use it to change
+// the source in between.
+var testHookBeforeRemove func(src string)
+
 // Digest is a SHA-256 content digest.
 type Digest [sha256.Size]byte
 
@@ -319,13 +329,15 @@ func parseContSuffix(s string) (base string, n int, ok bool) {
 	return s[:dash], n, true
 }
 
-// ErrFailedRemovingOriginal occurs when the original file cannot be removed
-// after its content has safely reached the destination. When returned alongside
-// a non-empty destination path, the destination file is already committed.
+// ErrFailedRemovingOriginal reports that the destination is in place but the
+// original was kept, because it could not be removed or because it changed. If
+// the error matches ErrContentMismatch, File may hold newer content than the
+// destination: do not delete it.
 type ErrFailedRemovingOriginal struct {
-	// Err is the underlying error from the remove operation.
+	// Err is the underlying error: the failed remove, or the proof that File
+	// changed since it was read.
 	Err error
-	// File is the path of the original file that could not be removed.
+	// File is the path of the original file that was kept.
 	File string
 }
 
@@ -465,6 +477,19 @@ func sameFile(src, dst string) bool {
 
 // Move tries to move a file atomically using rename if possible,
 // falling back to copy+delete if files are on different filesystems.
+//
+// Across filesystems, src is checked before the copy is published and again
+// before src is deleted. If its identity, size or modification time changed,
+// src is kept. Before publishing, dst is untouched and the error is an
+// *ErrFailedMovingFile; after publishing, the destination path is returned
+// with an *ErrFailedRemovingOriginal. Both match ErrContentMismatch. A write
+// after the last check, or a same-size rewrite that leaves the modification
+// time unchanged, is not detected.
+//
+// If dst is a separate file with the same bytes, src is deleted and dst stays
+// as it is; src's mode, times and other metadata are lost. If src changed
+// after the comparison, it is kept and dst is returned with an
+// *ErrFailedRemovingOriginal.
 func Move(src, dst string) (string, error) {
 	var f Flow
 	return f.Move(src, dst)
@@ -488,8 +513,7 @@ func (f *Flow) Move(src, dst string) (string, error) {
 // comparing against an existing destination; src is left intact. The rename
 // itself is not interrupted. Across filesystems the copy is
 // cancelled between chunks and its temporary file removed, leaving src
-// intact; once the destination is published the move completes, including
-// removal of src.
+// intact. Once the destination is published, ctx is no longer checked.
 func (f *Flow) MoveContext(ctx context.Context, src, dst string) (string, error) {
 	r, err := f.MoveResult(ctx, src, dst)
 	return r.Path, err
@@ -551,10 +575,12 @@ type dstEntry struct {
 // resolveDst decides where an operation on src may write. It returns the
 // destination path to use and whether dst already holds content identical
 // to src (in which case no write is needed). When verify is set and dst is
-// identical, sum is src's digest, computed during the comparison.
-func (f *Flow) resolveDst(ctx context.Context, src, dst string, verify bool) (path string, identical bool, sum Digest, err error) {
+// identical, sum is src's digest, computed during the comparison. info is the
+// Stat of the opened source when dst held a regular file to compare, so a
+// caller that deduplicates and then deletes src can check it first.
+func (f *Flow) resolveDst(ctx context.Context, src, dst string, verify bool) (path string, identical bool, sum Digest, info os.FileInfo, err error) {
 	if src == dst {
-		return "", false, sum, ErrSameFile
+		return "", false, sum, nil, ErrSameFile
 	}
 	// One Lstat of dst decides the common cases: an absent destination is
 	// free and cannot be the same file, a regular file reuses that stat for
@@ -564,19 +590,19 @@ func (f *Flow) resolveDst(ctx context.Context, src, dst string, verify bool) (pa
 	d := lstatDstFunc(src, dst)
 	if !d.exists {
 		// Missing or inaccessible: nothing to dedup against or name around.
-		return dst, false, sum, nil
+		return dst, false, sum, nil, nil
 	}
 	if d.same || (d.symlink && sameFile(src, dst)) {
-		return "", false, sum, ErrSameFile
+		return "", false, sum, nil, ErrSameFile
 	}
 	if d.regular {
 		var h hash.Hash
 		if verify {
 			h = sha256.New()
 		}
-		same, err := compare(ctx, src, dst, h)
+		same, srcInfo, err := compare(ctx, src, dst, h)
 		if err != nil {
-			return "", false, sum, fmt.Errorf("checking file identity: %w", err)
+			return "", false, sum, nil, fmt.Errorf("checking file identity: %w", err)
 		}
 		if same {
 			// With AllowOverwriteFallback on, an empty destination is never a
@@ -591,12 +617,12 @@ func (f *Flow) resolveDst(ctx context.Context, src, dst string, verify bool) (pa
 				// inode numbers cannot show that (a share spelling one name
 				// two ways), removing src would remove the only copy.
 				if sameEntry(src, dst, d.same) {
-					return "", false, sum, ErrSameFile
+					return "", false, sum, nil, ErrSameFile
 				}
 				if h != nil {
 					h.Sum(sum[:0])
 				}
-				return dst, true, sum, nil
+				return dst, true, sum, srcInfo, nil
 			}
 		}
 	}
@@ -604,9 +630,9 @@ func (f *Flow) resolveDst(ctx context.Context, src, dst string, verify bool) (pa
 	// special file: an occupied name for FindAvailableName to resolve.
 	path, err = f.findAvailableName(dst)
 	if err != nil {
-		return "", false, sum, fmt.Errorf("finding available name: %w", err)
+		return "", false, sum, nil, fmt.Errorf("finding available name: %w", err)
 	}
-	return path, false, sum, nil
+	return path, false, sum, nil, nil
 }
 
 // Rename attempts to rename a file from src to dst, handling naming conflicts.
@@ -621,15 +647,20 @@ func Rename(src, dst string) (string, error) {
 // stage receives the resolved destination, so a copy stages inside the
 // directory it is about to publish into. When verify is set, the Result's
 // digest comes from the identical-destination comparison or from stage.
+//
+// It returns the Stat of the opened source, taken before its first byte was
+// read, when the source's content was read: from the identical-destination
+// comparison or from stage. The Stat is nil when src was itself renamed into
+// place, and a caller that deletes src otherwise checks it first.
 func (f *Flow) publishWithRetry(
 	ctx context.Context,
 	src, dst string,
 	verify bool,
-	onIdentical func() error,
-	stage func(dst string) (stagedPath string, sum Digest, cleanup func(), err error),
-) (Result, error) {
+	stage func(dst string) (stagedPath string, sum Digest, info os.FileInfo, cleanup func(), err error),
+) (Result, os.FileInfo, error) {
 	var staged string
 	var sum Digest
+	var info os.FileInfo
 	var cleanup func()
 	defer func() {
 		if cleanup != nil {
@@ -638,24 +669,20 @@ func (f *Flow) publishWithRetry(
 	}()
 
 	for range maxIncrementAttempts {
-		path, identical, dupSum, err := f.resolveDst(ctx, src, dst, verify)
+		path, identical, dupSum, dupInfo, err := f.resolveDst(ctx, src, dst, verify)
 		if err != nil {
 			if errors.Is(err, ErrSameFile) {
-				return Result{}, err
+				return Result{}, nil, err
 			}
-			return Result{}, &ErrFailedMovingFile{Err: err, Src: src, Dst: dst}
+			return Result{}, nil, &ErrFailedMovingFile{Err: err, Src: src, Dst: dst}
 		}
 		if identical {
-			r := Result{Path: dst, Digest: dupSum}
-			if err := onIdentical(); err != nil {
-				return r, err
-			}
-			return r, nil
+			return Result{Path: dst, Digest: dupSum}, dupInfo, nil
 		}
 		if staged == "" {
-			staged, sum, cleanup, err = stage(path)
+			staged, sum, info, cleanup, err = stage(path)
 			if err != nil {
-				return Result{}, &ErrFailedMovingFile{Err: err, Src: src, Dst: path}
+				return Result{}, nil, &ErrFailedMovingFile{Err: err, Src: src, Dst: path}
 			}
 		}
 
@@ -668,7 +695,7 @@ func (f *Flow) publishWithRetry(
 			// is never retried.
 			if dir := filepath.Dir(path); !taken(dir) {
 				if mkErr := f.makeDir(dir); mkErr != nil {
-					return Result{}, &ErrFailedMovingFile{Err: mkErr, Src: src, Dst: path}
+					return Result{}, nil, &ErrFailedMovingFile{Err: mkErr, Src: src, Dst: path}
 				}
 				err = renamePublish(staged, path, f.AllowOverwriteFallback)
 			}
@@ -677,28 +704,31 @@ func (f *Flow) publishWithRetry(
 			// Whether or not the retry above ran, the destination name was,
 			// or may have been, created. The caller gets the source and the
 			// exact name used, never the staged temporary file.
-			return Result{}, &ErrFailedMovingFile{Err: err, Src: src, Dst: path}
+			return Result{}, nil, &ErrFailedMovingFile{Err: err, Src: src, Dst: path}
 		}
 		if err == nil {
 			// The entry is published; syncing the parent is best-effort
 			// durability that cannot be rolled back. A failure here must not
 			// report a completed publish as failed.
 			_ = syncDir(filepath.Dir(path))
-			return Result{Path: path, Digest: sum}, nil
+			return Result{Path: path, Digest: sum}, info, nil
 		}
 		var rmErr *ErrFailedRemovingOriginal
 		if errors.As(err, &rmErr) {
-			// The file landed at path but src could not be removed.
-			return Result{Path: path, Digest: sum}, err
+			// The file landed at path but src could not be removed. renameNoReplace
+			// reports this where its link and remove are two steps.
+			return Result{Path: path, Digest: sum}, info, err
 		}
 		if errors.Is(err, fs.ErrExist) {
-			// A concurrent writer took the name; resolve again.
+			// A concurrent writer took the name; resolve again. A staged copy
+			// is reused, so no second source check runs here: the check before
+			// the delete covers a source that changed after it was staged.
 			continue
 		}
-		return Result{}, &ErrFailedMovingFile{Err: err, Src: src, Dst: path}
+		return Result{}, nil, &ErrFailedMovingFile{Err: err, Src: src, Dst: path}
 	}
 
-	return Result{}, &ErrFailedMovingFile{Err: ErrMaxAttemptsReached, Src: src, Dst: dst}
+	return Result{}, nil, &ErrFailedMovingFile{Err: ErrMaxAttemptsReached, Src: src, Dst: dst}
 }
 
 // Rename attempts to rename a file from src to dst, handling naming conflicts.
@@ -708,6 +738,11 @@ func (f *Flow) publishWithRetry(
 // Anything at dst, including a directory, is an occupied name resolved by
 // FindAvailableName; Rename never renames into a directory. Move and Copy
 // behave the same way.
+//
+// If dst is a separate file with the same bytes, src is deleted and dst stays
+// as it is; src's mode, times and other metadata are lost. If src changed
+// after the comparison, it is kept and dst is returned with an
+// *ErrFailedRemovingOriginal.
 func (f *Flow) Rename(src, dst string) (string, error) {
 	r, _, err := f.rename(context.Background(), src, dst, false)
 	return r.Path, err
@@ -716,22 +751,45 @@ func (f *Flow) Rename(src, dst string) (string, error) {
 // rename is Rename, honouring ctx while comparing against an existing
 // destination. renamed reports that src was renamed rather than deduplicated
 // against an identical destination; when verify is set the dedup Result
-// carries src's digest.
+// carries src's digest. Deduplication deletes src, so it checks the source
+// first, exactly as a move across filesystems does.
 func (f *Flow) rename(ctx context.Context, src, dst string, verify bool) (r Result, renamed bool, err error) {
 	if err := f.validateRegularFile(src, dst); err != nil {
 		return Result{}, false, err
 	}
-	renamed = true
-	r, err = f.publishWithRetry(ctx, src, dst, verify, func() error {
-		renamed = false
-		if err := os.Remove(src); err != nil {
-			return &ErrFailedRemovingOriginal{Err: err, File: src}
-		}
-		return nil
-	}, func(string) (string, Digest, func(), error) {
-		return src, Digest{}, nil, nil
+	r, info, err := f.publishWithRetry(ctx, src, dst, verify, func(string) (string, Digest, os.FileInfo, func(), error) {
+		return src, Digest{}, nil, nil, nil
 	})
-	return r, renamed, err
+	if err != nil {
+		return r, true, err
+	}
+	if info != nil {
+		return r, false, removeSource(src, info)
+	}
+	return r, true, nil
+}
+
+// removeSource deletes src after checking that it still is the file that was
+// read: same identity, same size, same modification time. info is the Stat of
+// the opened source, and only a caller that read the source calls this.
+//
+// A changed source is kept and reported as *ErrFailedRemovingOriginal wrapping
+// an error that matches ErrContentMismatch: it may hold content the destination
+// does not, so deleting it could lose data. The check and the delete are
+// adjacent, and handles are closed by now, because Windows cannot remove an
+// open file. The test seam sits before the check, where a real change in the
+// window between the publish and the delete would land.
+func removeSource(src string, info os.FileInfo) error {
+	if testHookBeforeRemove != nil {
+		testHookBeforeRemove(src)
+	}
+	if err := requireSamePath(src, info); err != nil {
+		return &ErrFailedRemovingOriginal{Err: err, File: src}
+	}
+	if err := os.Remove(src); err != nil {
+		return &ErrFailedRemovingOriginal{Err: err, File: src}
+	}
+	return nil
 }
 
 // fileMove moves a file across filesystems by copy + remove; see moveByCopy.
@@ -741,14 +799,19 @@ func (f *Flow) fileMove(ctx context.Context, src, dst string) (string, error) {
 }
 
 // moveByCopy moves a file across filesystems by copy + remove. src is removed
-// only after the copy, verified when f.Verify is set, is published.
+// only after the copy, verified when f.Verify is set, is published, and only if
+// it is still the file that was read.
 func (f *Flow) moveByCopy(ctx context.Context, src, dst string) (Result, error) {
-	r, err := f.CopyResult(ctx, src, dst)
+	r, info, err := f.copyResult(ctx, src, dst, func(info os.FileInfo) error {
+		return requireSamePath(src, info)
+	})
 	if err != nil {
-		return Result{}, err
+		// r carries the destination path whenever the copy is in place, and is
+		// empty for every error before publishing.
+		return r, err
 	}
-	if err := os.Remove(src); err != nil {
-		return r, &ErrFailedRemovingOriginal{Err: err, File: src}
+	if err := removeSource(src, info); err != nil {
+		return r, err
 	}
 	return r, nil
 }
@@ -828,54 +891,69 @@ func Equal(file1, file2 string) (bool, error) {
 
 // equal is Equal but stops reading when ctx is done.
 func equal(ctx context.Context, file1, file2 string) (bool, error) {
-	return compare(ctx, file1, file2, nil)
+	same, _, err := compare(ctx, file1, file2, nil)
+	return same, err
 }
 
 // compare is equal, additionally writing the bytes read from file1 to h when
-// h is non-nil. When the files are identical, h has seen all of file1.
-func compare(ctx context.Context, file1, file2 string, h hash.Hash) (bool, error) {
-	f1Info, err := os.Stat(file1)
+// h is non-nil. When the files are identical, h has seen all of file1. It
+// returns the Stat of the opened file1, taken before its first byte is read, so
+// a caller that deletes file1 can check it first. It returns a nil Stat when the
+// sizes answered the question before either file was opened.
+//
+// The path stats answer a differing size before anything is opened: a
+// destination that cannot be read still gets a conflict name instead of a
+// permission error, and a FIFO of another size is never opened, which would
+// block. Both sizes are then compared again on the open files, because the
+// path stats can go stale when a file is replaced between the stat and the
+// open, and the open source's Stat is the reference the caller checks.
+func compare(ctx context.Context, file1, file2 string, h hash.Hash) (bool, os.FileInfo, error) {
+	pathStat1, err := os.Stat(file1)
 	if err != nil {
-		return false, fmt.Errorf("stat file1: %w", err)
+		return false, nil, fmt.Errorf("stat file1: %w", err)
 	}
-	f2Info, err := os.Stat(file2)
+	pathStat2, err := os.Stat(file2)
 	if err != nil {
-		return false, fmt.Errorf("stat file2: %w", err)
+		return false, nil, fmt.Errorf("stat file2: %w", err)
 	}
-
-	// Quick check: if sizes differ, files are not identical
-	if f1Info.Size() != f2Info.Size() {
-		return false, nil
+	if pathStat1.Size() != pathStat2.Size() {
+		return false, nil, nil
 	}
 
 	f1, err := os.Open(file1)
 	if err != nil {
-		return false, fmt.Errorf("opening first file: %w", err)
+		return false, nil, fmt.Errorf("opening first file: %w", err)
 	}
 	defer func() { _ = f1.Close() }() // read-only; nothing to flush
 
 	f2, err := os.Open(file2)
 	if err != nil {
-		return false, fmt.Errorf("opening second file: %w", err)
+		return false, nil, fmt.Errorf("opening second file: %w", err)
 	}
 	defer func() { _ = f2.Close() }()
+
+	f1Info, err := f1.Stat()
+	if err != nil {
+		return false, nil, fmt.Errorf("stat file1: %w", err)
+	}
+	f2Info, err := f2.Stat()
+	if err != nil {
+		return false, nil, fmt.Errorf("stat file2: %w", err)
+	}
+	if f1Info.Size() != f2Info.Size() {
+		return false, f1Info, nil
+	}
 
 	// Two paths that resolve to one regular file (a hard link, a symlink, or
 	// the same path twice) are identical by construction: no copy separates
 	// them, so there is nothing to read. The digest path and cancellable path
 	// still read, since they have work of their own to do. Directories are
 	// excluded: two stats of one directory agree, but only reading reports
-	// that dirs have no content. The stats above only gate the check: they can
-	// go stale if a path is replaced between the stat and the open, so
-	// identity is confirmed on the open descriptions, which cannot be
-	// redirected. sameInodeFunc is the replacement seam for filesystems whose
-	// inode numbers differ for two spellings of one file.
-	if h == nil && ctx.Done() == nil && sameInodeFunc(f1Info, f2Info) {
-		o1, err1 := f1.Stat()
-		o2, err2 := f2.Stat()
-		if err1 == nil && err2 == nil && o1.Mode().IsRegular() && sameInodeFunc(o1, o2) {
-			return true, nil
-		}
+	// that dirs have no content. Identity comes from the open descriptions,
+	// which cannot be redirected. sameInodeFunc is the replacement seam for
+	// filesystems whose inode numbers differ for two spellings of one file.
+	if h == nil && ctx.Done() == nil && f1Info.Mode().IsRegular() && sameInodeFunc(f1Info, f2Info) {
+		return true, f1Info, nil
 	}
 
 	var r1, r2 io.Reader = f1, f2
@@ -885,7 +963,8 @@ func compare(ctx context.Context, file1, file2 string, h hash.Hash) (bool, error
 	if h != nil {
 		r1 = io.TeeReader(r1, h)
 	}
-	return readersEqual(r1, r2, f1Info.Size())
+	same, err := readersEqual(r1, r2, f1Info.Size())
+	return same, f1Info, err
 }
 
 // ctxReader fails reads with ctx's error once ctx is done.
@@ -1004,24 +1083,32 @@ func (f *Flow) CopyContext(ctx context.Context, src, dst string) (string, error)
 // CopyResult is like CopyContext but returns a Result, which carries the
 // copied content's digest when f.Verify is set.
 func (f *Flow) CopyResult(ctx context.Context, src, dst string) (Result, error) {
+	r, _, err := f.copyResult(ctx, src, dst, nil)
+	return r, err
+}
+
+// copyResult is CopyResult, also reporting the Stat of the opened source, taken
+// before its first byte was read, so a caller that then deletes src can check
+// it first. check, when non-nil, runs at the end of staging while the source is
+// still open; an error removes the staging file and publishes nothing. Copy
+// passes nil: a copy leaves its source alone whatever happens to it.
+func (f *Flow) copyResult(ctx context.Context, src, dst string, check func(os.FileInfo) error) (Result, os.FileInfo, error) {
 	if err := ctx.Err(); err != nil {
-		return Result{}, &ErrFailedMovingFile{Err: err, Src: src, Dst: dst}
+		return Result{}, nil, &ErrFailedMovingFile{Err: err, Src: src, Dst: dst}
 	}
 	if err := f.validateRegularFile(src, dst); err != nil {
-		return Result{}, err
+		return Result{}, nil, err
 	}
-	return f.publishWithRetry(ctx, src, dst, f.Verify, func() error {
-		return nil
-	}, func(dst string) (string, Digest, func(), error) {
-		tmpName, sum, err := f.copyToTemp(ctx, src, filepath.Dir(dst))
+	return f.publishWithRetry(ctx, src, dst, f.Verify, func(dst string) (string, Digest, os.FileInfo, func(), error) {
+		tmpName, sum, info, err := f.copyToTemp(ctx, src, filepath.Dir(dst), check)
 		if err != nil {
-			return "", sum, nil, err
+			return "", sum, nil, nil, err
 		}
 		if err := ctx.Err(); err != nil {
 			removeTemp(tmpName)
-			return "", sum, nil, err
+			return "", sum, nil, nil, err
 		}
-		return tmpName, sum, func() { removeTemp(tmpName) }, nil
+		return tmpName, sum, info, func() { removeTemp(tmpName) }, nil
 	})
 }
 
@@ -1031,20 +1118,27 @@ func (f *Flow) CopyResult(ctx context.Context, src, dst string) (Result, error) 
 // between chunks when ctx is done. When f.Verify is set it hashes src while
 // copying, re-reads the synced temporary file, and fails with
 // ErrDigestMismatch if the digests differ. It returns the temporary file's
-// path and, with Verify, its digest.
-func (f *Flow) copyToTemp(ctx context.Context, src, dir string) (string, Digest, error) {
+// path, with Verify its digest, and the Stat of the opened source taken before
+// its first byte was read.
+//
+// check, when non-nil, runs once the copy is staged and while the source is
+// still open; an error removes the staging file and publishes nothing. An open
+// file keeps its inode number on filesystems that make numbers up from names,
+// so the check compares the identity the copy read.
+func (f *Flow) copyToTemp(ctx context.Context, src, dir string, check func(os.FileInfo) error) (string, Digest, os.FileInfo, error) {
 	var sum Digest
 	sourceFile, err := os.Open(src)
 	if err != nil {
-		return "", sum, fmt.Errorf("opening source file: %w", err)
+		return "", sum, nil, fmt.Errorf("opening source file: %w", err)
 	}
 	defer func() { _ = sourceFile.Close() }() // read-only; nothing to flush
 
 	// Stat the open source before io.Copy so the captured access time is the
-	// pre-copy value, not one bumped by reading the file.
+	// pre-copy value, not one bumped by reading the file, and so the copy has
+	// one reference the caller can check the source against afterwards.
 	sourceInfo, err := sourceFile.Stat()
 	if err != nil {
-		return "", sum, fmt.Errorf("getting source file info: %w", err)
+		return "", sum, nil, fmt.Errorf("getting source file info: %w", err)
 	}
 
 	tmp, err := os.CreateTemp(dir, ".fileflow-*")
@@ -1054,12 +1148,12 @@ func (f *Flow) copyToTemp(ctx context.Context, src, dir string) (string, Digest,
 		// dangling symlink at dir is taken, so it fails with the create
 		// error instead of a misleading directory-creation error.
 		if mkErr := f.makeDir(dir); mkErr != nil {
-			return "", sum, mkErr
+			return "", sum, nil, mkErr
 		}
 		tmp, err = os.CreateTemp(dir, ".fileflow-*")
 	}
 	if err != nil {
-		return "", sum, fmt.Errorf("creating temporary destination file: %w", err)
+		return "", sum, nil, fmt.Errorf("creating temporary destination file: %w", err)
 	}
 	tmpName := tmp.Name()
 	success := false
@@ -1078,7 +1172,7 @@ func (f *Flow) copyToTemp(ctx context.Context, src, dir string) (string, Digest,
 		r = io.TeeReader(sourceFile, h)
 	}
 	if _, err := copyData(ctx, tmp, r, sourceInfo.Size(), f.Progress); err != nil {
-		return "", sum, fmt.Errorf("copying file content: %w", err)
+		return "", sum, nil, fmt.Errorf("copying file content: %w", err)
 	}
 
 	if h != nil {
@@ -1093,7 +1187,7 @@ func (f *Flow) copyToTemp(ctx context.Context, src, dir string) (string, Digest,
 	// 0444 permissions), so nothing writes by path after this point:
 	// verification reads the open file instead.
 	if err := tmp.Chmod(sourceInfo.Mode()); err != nil {
-		return "", sum, fmt.Errorf("setting destination file mode: %w", err)
+		return "", sum, nil, fmt.Errorf("setting destination file mode: %w", err)
 	}
 
 	sync := tmp.Sync
@@ -1101,21 +1195,21 @@ func (f *Flow) copyToTemp(ctx context.Context, src, dir string) (string, Digest,
 		sync = func() error { return testHookCopySync(tmp) }
 	}
 	if err := sync(); err != nil {
-		return "", sum, fmt.Errorf("syncing file: %w", err)
+		return "", sum, nil, fmt.Errorf("syncing file: %w", err)
 	}
 
 	if h != nil {
 		got, err := hashOpenFile(ctx, tmp)
 		if err != nil {
-			return "", sum, fmt.Errorf("verifying copy: %w", err)
+			return "", sum, nil, fmt.Errorf("verifying copy: %w", err)
 		}
 		if got != sum {
-			return "", sum, ErrDigestMismatch
+			return "", sum, nil, ErrDigestMismatch
 		}
 	}
 
 	if err := tmp.Close(); err != nil {
-		return "", sum, fmt.Errorf("closing temporary destination file: %w", err)
+		return "", sum, nil, fmt.Errorf("closing temporary destination file: %w", err)
 	}
 
 	// Set times after Close, which can update mtime on some platforms.
@@ -1125,8 +1219,17 @@ func (f *Flow) copyToTemp(ctx context.Context, src, dir string) (string, Digest,
 		_ = os.Chtimes(tmpName, atime(sourceInfo), sourceInfo.ModTime())
 	}
 
+	if testHookAfterStaging != nil {
+		testHookAfterStaging(src, tmpName)
+	}
+	if check != nil {
+		if err := check(sourceInfo); err != nil {
+			return "", sum, nil, err
+		}
+	}
+
 	success = true
-	return tmpName, sum, nil
+	return tmpName, sum, sourceInfo, nil
 }
 
 // copyData copies src to dst and returns the number of bytes copied. When ctx

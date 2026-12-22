@@ -63,3 +63,37 @@ func TestCopyOntoFifoUsesConflictSuffix(t *testing.T) {
 		t.Fatalf("copied content = %q; want %q", data, "payload")
 	}
 }
+
+// A differing size from the path stats answers before either path is opened:
+// opening a fifo would block until a writer appears.
+func TestEqualFifoAndFileOfOtherSize(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "pipe")
+	if err := syscall.Mkfifo(fifo, 0644); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	file := filepath.Join(dir, "file.txt")
+	if err := os.WriteFile(file, []byte("payload"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, pair := range [][2]string{{fifo, file}, {file, fifo}} {
+		type result struct {
+			same bool
+			err  error
+		}
+		done := make(chan result, 1)
+		go func(a, b string) {
+			same, err := Equal(a, b)
+			done <- result{same, err}
+		}(pair[0], pair[1])
+		select {
+		case res := <-done:
+			if res.same || res.err != nil {
+				t.Errorf("Equal(%q, %q) = %v, %v; want false, nil", pair[0], pair[1], res.same, res.err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("Equal(%q, %q) blocked opening a fifo", pair[0], pair[1])
+		}
+	}
+}

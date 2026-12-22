@@ -12,8 +12,10 @@ import (
 // different content and never selects a suffixed name. It returns dst on success.
 //
 // Across filesystems it copies into a temporary file in the destination directory
-// before publishing, then removes src. If that removal fails, it returns dst and
-// an *ErrFailedRemovingOriginal: the replacement has already succeeded.
+// before publishing, then removes src. If that removal fails, or src changed
+// after it was read, it returns dst and an *ErrFailedRemovingOriginal: the
+// replacement has already succeeded. src is checked before the copy is
+// published and again before it is deleted, as [Move] describes.
 //
 // Source symlinks and non-regular files are rejected with fs.ErrInvalid. A
 // destination symlink is replaced, not followed. Paths referring to the same file
@@ -50,7 +52,7 @@ func (f *Flow) Replace(src, dst string) (string, error) {
 		// The same position on two weak filesystems is only one file when the
 		// bytes match as well; otherwise Replace has a different file to
 		// overwrite, at the same relative path on another share.
-		identical, err := compare(context.Background(), src, dst, nil)
+		identical, _, err := compare(context.Background(), src, dst, nil)
 		if err != nil {
 			return "", &ErrFailedMovingFile{Err: err, Src: src, Dst: dst}
 		}
@@ -69,9 +71,18 @@ func (f *Flow) Replace(src, dst string) (string, error) {
 		return "", &ErrFailedMovingFile{Err: err, Src: src, Dst: dst}
 	}
 
-	// Publish only after copying and syncing the full file on the target volume.
-	tmp, _, err := f.copyToTemp(context.Background(), src, filepath.Dir(dst))
+	return f.replaceByCopy(src, dst)
+}
+
+// replaceByCopy is the cross-filesystem path of Replace: it stages a synced
+// copy of src in dst's directory, publishes it over dst, and removes src once
+// it is shown to still be the file that was read. Unexported so tests can
+// exercise it without a second filesystem.
+func (f *Flow) replaceByCopy(src, dst string) (string, error) {
+	check := func(info os.FileInfo) error { return requireSamePath(src, info) }
+	tmp, _, sourceInfo, err := f.copyToTemp(context.Background(), src, filepath.Dir(dst), check)
 	if err != nil {
+		// The staging file is already gone: copyToTemp removes it.
 		return "", &ErrFailedMovingFile{Err: err, Src: src, Dst: dst}
 	}
 	defer removeTemp(tmp) // no-op after a successful publish
@@ -79,8 +90,8 @@ func (f *Flow) Replace(src, dst string) (string, error) {
 		return "", &ErrFailedMovingFile{Err: err, Src: src, Dst: dst}
 	}
 	_ = syncDir(filepath.Dir(dst))
-	if err := os.Remove(src); err != nil {
-		return dst, &ErrFailedRemovingOriginal{Err: err, File: src}
+	if err := removeSource(src, sourceInfo); err != nil {
+		return dst, err
 	}
 	return dst, nil
 }
