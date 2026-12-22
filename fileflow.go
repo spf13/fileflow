@@ -514,14 +514,17 @@ func (f *Flow) MoveResult(ctx context.Context, src, dst string) (Result, error) 
 		if errors.Is(err, ErrRenameUncertain) {
 			// The destination name was, or may have been, created: never
 			// copy or retry, which could publish under another name or
-			// remove the only copy.
-			return Result{}, err
+			// remove the only copy. r is empty here.
+			return r, err
 		}
 		if isCrossDeviceError(err) {
 			// If the file is on a different drive, copy it instead
 			return f.moveByCopy(ctx, src, dst)
 		}
-		return Result{}, err
+		// A committed destination keeps its path: the rename landed but the
+		// original could not be removed (*ErrFailedRemovingOriginal). Every
+		// other failure leaves r empty.
+		return r, err
 	}
 	if f.Verify && renamed {
 		// The move is committed, so hash regardless of ctx.

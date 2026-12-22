@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -718,5 +719,91 @@ func TestCopyExclusiveReadBackRequestSize(t *testing.T) {
 	}
 	if sum != digestOf(data) {
 		t.Errorf("digest = %s; want %s", sum, digestOf(data))
+	}
+}
+
+// TestMovePathWhenOriginalNotRemoved covers a committed destination whose
+// source could not be removed: Move, MoveContext and MoveResult must all
+// return the final path alongside the error.
+func TestMovePathWhenOriginalNotRemoved(t *testing.T) {
+	for _, op := range []string{"Move", "MoveContext", "MoveResult"} {
+		t.Run(op, func(t *testing.T) {
+			dir := t.TempDir()
+			src := filepath.Join(dir, "src.bin")
+			dst := filepath.Join(dir, "dst.bin")
+			writeFixture(t, src, []byte("payload"))
+
+			setHook(t, &renamePublish, func(src, dst string, _ bool) error {
+				return &ErrFailedRemovingOriginal{Err: syscall.EACCES, File: src}
+			})
+
+			var final string
+			var result Result
+			var err error
+			switch op {
+			case "Move":
+				final, err = Move(src, dst)
+			case "MoveContext":
+				final, err = MoveContext(context.Background(), src, dst)
+			case "MoveResult":
+				result, err = (&Flow{}).MoveResult(context.Background(), src, dst)
+				final = result.Path
+			}
+			var rmErr *ErrFailedRemovingOriginal
+			if !errors.As(err, &rmErr) {
+				t.Fatalf("%s() error = %v; want *ErrFailedRemovingOriginal", op, err)
+			}
+			if final != dst {
+				t.Errorf("%s() path = %q; want %q", op, final, dst)
+			}
+			if op == "MoveResult" && result.Digest != (Digest{}) {
+				t.Errorf("MoveResult() digest = %s; want zero", result.Digest)
+			}
+		})
+	}
+}
+
+// TestMoveResultEmptyPathForOtherErrors covers the other side: only a committed
+// destination carries a path, so every other failure returns an empty Result.
+func TestMoveResultEmptyPathForOtherErrors(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.bin")
+	writeFixture(t, src, []byte("payload"))
+	dst := filepath.Join(dir, "dst.bin")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	setHook(t, &renamePublish, func(src, dst string, _ bool) error {
+		return ErrRenameUncertain
+	})
+
+	cases := []struct {
+		name string
+		call func() (Result, error)
+	}{
+		{"context cancelled", func() (Result, error) {
+			return (&Flow{}).MoveResult(ctx, src, dst)
+		}},
+		{"missing source", func() (Result, error) {
+			return (&Flow{}).MoveResult(context.Background(), filepath.Join(dir, "missing.bin"), dst)
+		}},
+		{"same file", func() (Result, error) {
+			return (&Flow{}).MoveResult(context.Background(), src, src)
+		}},
+		{"uncertain", func() (Result, error) {
+			return (&Flow{}).MoveResult(context.Background(), src, dst)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := tc.call()
+			if err == nil {
+				t.Fatal("MoveResult() succeeded; want an error")
+			}
+			if result != (Result{}) {
+				t.Errorf("MoveResult() = %+v; want an empty Result", result)
+			}
+		})
 	}
 }
