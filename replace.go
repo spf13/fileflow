@@ -26,6 +26,10 @@ import (
 // Replace does not promise crash durability. Sync and close a staged source before
 // calling Replace when its durability matters.
 //
+// On Windows, a refused replace is retried for up to about two seconds, because
+// the file may only be in use. Missing permission looks the same, so it also
+// takes that long to fail.
+//
 // A copy carries content, permission mode and, where the filesystem allows,
 // modification and access times. Nothing else is copied: extended attributes,
 // ACLs, ownership, creation time and alternate data streams are lost when Move

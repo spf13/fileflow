@@ -35,7 +35,9 @@ var testHookReplaceSyncDir func(dir string) error
 // symlink, the link itself is replaced, never the file it points to. On
 // Windows the rename overwrites an existing file via
 // MoveFileEx(MOVEFILE_REPLACE_EXISTING), and perm only controls the read-only
-// attribute.
+// attribute. A refused replace is retried there for up to about two seconds,
+// because the file may only be in use. Missing permission looks the same, so it
+// also takes that long to fail.
 //
 // Missing parent directories are created according to [Flow.NoCreateDirs] and
 // [Flow.DirMode]. On an error the staging file is removed. If the process is
