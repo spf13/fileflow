@@ -264,12 +264,12 @@ func TestCopyExclusiveVerifyFailures(t *testing.T) {
 			}
 		})
 		var f Flow
-		err := func() error {
-			_, err := f.CopyExclusive(context.Background(), src, dst)
-			return err
-		}()
+		sum, err := f.CopyExclusive(context.Background(), src, dst)
 		if !errors.Is(err, ErrDigestMismatch) {
 			t.Fatalf("error = %v; want ErrDigestMismatch", err)
+		}
+		if sum != (Digest{}) {
+			t.Errorf("digest = %s with a mismatch; want the zero Digest", sum)
 		}
 		if errors.Is(err, fs.ErrExist) {
 			t.Errorf("a verification failure matches fs.ErrExist: %v", err)
@@ -316,9 +316,14 @@ func TestCopyExclusiveSourceChanged(t *testing.T) {
 		}
 	})
 	var f Flow
-	_, err := f.CopyExclusive(context.Background(), src, dst)
+	sum, err := f.CopyExclusive(context.Background(), src, dst)
 	if err == nil {
 		t.Fatal("CopyExclusive() succeeded after the source changed")
+	}
+	// The copy read back and matched, but it is not known to be the source any
+	// more: an error never carries a digest.
+	if sum != (Digest{}) {
+		t.Errorf("digest = %s with a changed source; want the zero Digest", sum)
 	}
 	if errors.Is(err, fs.ErrExist) {
 		t.Errorf("a changed source matches fs.ErrExist: %v", err)

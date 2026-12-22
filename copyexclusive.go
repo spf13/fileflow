@@ -43,6 +43,8 @@ import (
 // does not sync, so if the program stopped before CopyExclusive returned, sync
 // the copy and its folder first.
 func (f *Flow) CopyExclusive(ctx context.Context, src, dst string) (Digest, error) {
+	// sum is the zero Digest returned with every error below. The computed
+	// digest reaches it only on the success path, after dst is saved.
 	var sum Digest
 	if err := ctx.Err(); err != nil {
 		return sum, &ErrFailedMovingFile{Err: err, Src: src, Dst: dst}
@@ -105,14 +107,17 @@ func (f *Flow) CopyExclusive(ctx context.Context, src, dst string) (Digest, erro
 		_ = out.Close()
 		return sum, &ErrFailedMovingFile{Err: fmt.Errorf("syncing destination file: %w", err), Src: src, Dst: dst}
 	}
-	h.Sum(sum[:0])
+	// The digest is kept in want until the last return: a failed read-back or a
+	// failed sync below must not publish it.
+	var want Digest
+	h.Sum(want[:0])
 
 	// Read back before setting the source's mode: that mode may deny the owner
 	// read, where an ACL or a group let the caller read the source.
 	if testHookExclusiveBeforeVerify != nil {
 		testHookExclusiveBeforeVerify(dst)
 	}
-	if err := verifyExclusive(ctx, dst, sourceInfo.Size(), sum); err != nil {
+	if err := verifyExclusive(ctx, dst, sourceInfo.Size(), want); err != nil {
 		_ = out.Close()
 		return sum, &ErrFailedMovingFile{Err: err, Src: src, Dst: dst}
 	}
@@ -150,6 +155,7 @@ func (f *Flow) CopyExclusive(ctx context.Context, src, dst string) (Digest, erro
 	if err := syncDir(filepath.Dir(dst)); err != nil {
 		return sum, &ErrFailedMovingFile{Err: fmt.Errorf("syncing destination directory: %w", err), Src: src, Dst: dst}
 	}
+	sum = want
 	return sum, nil
 }
 
