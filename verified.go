@@ -26,9 +26,9 @@ import (
 )
 
 // ErrContentMismatch reports that a destination is not a distinct, unchanged,
-// byte-identical copy of the source, or that a path changed while being
-// proven. It never means the source is unusable: on any error the source is
-// kept.
+// byte-identical copy of the source, that a path changed while being proven,
+// or that a file could not be opened to check it. It never means the source is
+// unusable: on any error the source is kept.
 var ErrContentMismatch = errors.New("destination content does not match source")
 
 // ErrNotRemoved reports a source that was fully proven but that the filesystem
@@ -52,8 +52,12 @@ var (
 
 // VerifyCopy returns nil only when src and dest are separate regular files,
 // neither a symlink, holding exactly the same bytes, and neither changed while
-// being read. On any error the caller must keep src: a same-size rewrite
-// inside the filesystem's timestamp granularity cannot be detected here.
+// being read. On any error the caller must keep src. It does not catch a write
+// after its last check, nor a same-size rewrite after its bytes were compared
+// that leaves the modification time the same, whether the old time was put back
+// or the rewrite landed within one tick of the filesystem's clock. On macOS the
+// compare reads past the page cache, best effort; off macOS it may read from
+// cache.
 //
 // A dest recognized as src itself is refused, including through two mounts of
 // one share. A separate file at the same relative path on another share is
@@ -120,6 +124,7 @@ func openRegular(path string) (*os.File, os.FileInfo, error) {
 	if err != nil {
 		return nil, nil, notProven(fmt.Errorf("verifying copy: %w", err))
 	}
+	noCache(f)
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
@@ -159,17 +164,14 @@ func SameSnapshot(a, b os.FileInfo) bool {
 	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
-// RemoveVerified deletes src only after comparing every byte with each dest,
-// each a separate regular file, and checking just before the delete that no
-// file's identity, size or modification time changed. A write after that check,
-// or a same-size rewrite that leaves the modification time unchanged, is not
-// detected. It does not sync the copies, and reads may come from cache, so it
-// does not prove the bytes are on disk. It cannot detect that src and a dest
-// are one file when one path is local and the other goes through a share served
-// by the same machine. Handles are closed before the delete because Windows
-// cannot remove an open file. On any error src is kept and the
-// error matches ErrContentMismatch (a failed proof) or ErrNotRemoved (the
-// filesystem refused a proven delete).
+// RemoveVerified deletes src only after comparing every byte of it with each
+// dest. The compare is VerifyCopy's, with the same limits. Just before the
+// delete it checks every file's identity, size and modification time again,
+// from a handle opened then. A write after that check is not caught, and the
+// copies are not synced, so it does not prove the bytes are on disk. Handles
+// are closed before the delete because Windows cannot remove an open file. On
+// any error src is kept, and the error matches ErrContentMismatch or
+// ErrNotRemoved (the filesystem refused a proven delete).
 //
 // Destinations are compared with the source across two mounts of one share by
 // position, so the same file through both is refused; two destinations at one
@@ -218,13 +220,17 @@ func RemoveVerified(src string, dests ...string) error {
 	return nil
 }
 
-// requireSamePath proves path still names the file that was verified.
+// requireSamePath proves path still names the file the proof took: the stat
+// from a fresh open and the stat from the path both have to match it. The open
+// is what asks a network server for current attributes rather than the ones
+// the client cached before a write.
 func requireSamePath(path string, proven os.FileInfo) error {
-	now, err := os.Lstat(path)
+	f, now, err := openRegular(path)
 	if err != nil {
-		return fmt.Errorf("%w: %s changed after it was read: %w", ErrContentMismatch, path, err)
+		return err
 	}
-	if !now.Mode().IsRegular() || !SameSnapshot(proven, now) {
+	_ = f.Close()
+	if !SameSnapshot(proven, now) {
 		return fmt.Errorf("%w: %s changed after it was read", ErrContentMismatch, path)
 	}
 	return nil

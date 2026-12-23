@@ -12,19 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build darwin
+//go:build !darwin
 
 package fileflow
 
-import (
-	"os"
+import "os"
 
-	"golang.org/x/sys/unix"
-)
-
-// noCache asks the kernel to read the file past the unified buffer cache, so a
-// verification read is not served from the page cache that received the write.
-func noCache(f *os.File) error {
-	_, err := unix.FcntlInt(f.Fd(), unix.F_NOCACHE, 1)
-	return err
-}
+// noCache does nothing: this system offers no portable way to read a file past
+// its page cache.
+func noCache(*os.File) {}

@@ -12,12 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !darwin
+//go:build darwin
 
 package fileflow
 
-import "os"
+import (
+	"os"
 
-// noCache is a no-op: this system offers no portable way to read a file past
-// its page cache.
-func noCache(*os.File) error { return nil }
+	"golang.org/x/sys/unix"
+)
+
+// noCache asks the kernel to read f past the page cache, so a proof, copy or
+// read-back is not answered from pages an earlier read cached. Another computer
+// can rewrite a file while this one still holds the old pages, and the modified
+// time does not show it when the old time is put back or the rewrite lands
+// within one clock tick. Best effort: the kernel may still return pages it
+// already holds.
+func noCache(f *os.File) {
+	_, _ = unix.FcntlInt(f.Fd(), unix.F_NOCACHE, 1)
+}

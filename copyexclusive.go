@@ -34,7 +34,7 @@ import (
 // missing, partial, or another program's file: check it before removing it.
 //
 // On success the copy and its folder are synced, and dst was read back and
-// matched the SHA-256 of what was read from src. The read bypasses the cache on
+// matched the SHA-256 of what was read from src. Both reads bypass the cache on
 // macOS only. Permissions are copied; times are copied where the disk allows,
 // unless NoPreserveTimes is set. [Copy] says what else a copy does not carry.
 // DirMode, NoCreateDirs, NoPreserveTimes and Progress apply; other Flow
@@ -59,6 +59,7 @@ func (f *Flow) CopyExclusive(ctx context.Context, src, dst string) (Digest, erro
 		return sum, &ErrFailedMovingFile{Err: fmt.Errorf("opening source file: %w", err), Src: src, Dst: dst}
 	}
 	defer func() { _ = sourceFile.Close() }() // read-only; nothing to flush
+	noCache(sourceFile)
 
 	// Stat the open source before copying so the captured access time is the
 	// pre-copy value, not one bumped by reading the file.
@@ -169,9 +170,7 @@ func verifyExclusive(ctx context.Context, path string, size int64, want Digest) 
 	}
 	defer func() { _ = file.Close() }()
 
-	// Best-effort: a system without the control simply reads through its
-	// cache, which the docs state.
-	_ = noCache(file)
+	noCache(file)
 
 	info, err := file.Stat()
 	if err != nil {

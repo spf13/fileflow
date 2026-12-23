@@ -780,10 +780,10 @@ func (f *Flow) rename(ctx context.Context, src, dst string, verify bool) (r Resu
 //
 // A changed source is kept and reported as *ErrFailedRemovingOriginal wrapping
 // an error that matches ErrContentMismatch: it may hold content the destination
-// does not, so deleting it could lose data. The check and the delete are
-// adjacent, and handles are closed by now, because Windows cannot remove an
-// open file. The test seam sits before the check, where a real change in the
-// window between the publish and the delete would land.
+// does not, so deleting it could lose data. Handles are closed by now, because
+// Windows cannot remove an open file. The test seam sits before the check,
+// where a real change in the window between the publish and the delete would
+// land.
 func removeSource(src string, info os.FileInfo) error {
 	if testHookBeforeRemove != nil {
 		testHookBeforeRemove(src)
@@ -930,12 +930,14 @@ func compare(ctx context.Context, file1, file2 string, h hash.Hash) (bool, os.Fi
 		return false, nil, fmt.Errorf("opening first file: %w", err)
 	}
 	defer func() { _ = f1.Close() }() // read-only; nothing to flush
+	noCache(f1)
 
 	f2, err := os.Open(file2)
 	if err != nil {
 		return false, nil, fmt.Errorf("opening second file: %w", err)
 	}
 	defer func() { _ = f2.Close() }()
+	noCache(f2)
 
 	f1Info, err := f1.Stat()
 	if err != nil {
@@ -1142,6 +1144,7 @@ func (f *Flow) copyToTemp(ctx context.Context, src, dir string, check func(os.Fi
 		return "", sum, nil, fmt.Errorf("opening source file: %w", err)
 	}
 	defer func() { _ = sourceFile.Close() }() // read-only; nothing to flush
+	noCache(sourceFile)
 
 	// Stat the open source before io.Copy so the captured access time is the
 	// pre-copy value, not one bumped by reading the file, and so the copy has
