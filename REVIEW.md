@@ -1,6 +1,6 @@
 # Review guidelines: fileflow
 
-Small, dependency-light Go 1.24 package (`golang.org/x/sys` only) that moves, copies, renames, and explicitly replaces files, including across filesystems. Platform code is split across `fileflow_windows.go`/`fileflow_notwindows.go` and `replace_windows.go`/`replace_notwindows.go`.
+Small, dependency-light Go 1.25 package (`golang.org/x/sys` only) that moves, copies, renames, and explicitly replaces files, including across filesystems. Platform code is split across `fileflow_windows.go`/`fileflow_notwindows.go` and `replace_windows.go`/`replace_notwindows.go`.
 
 ## Flag (medium or higher)
 - The core safety guarantee in `readme.md`: `Move`, `Copy`, and `Rename` must never overwrite a non-identical file, including one created by a concurrent process between conflict resolution and the rename. Anything that introduces a delete-then-move window, drops the no-replace primitive, or lets `AllowOverwriteFallback` default to true.
