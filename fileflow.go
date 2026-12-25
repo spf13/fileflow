@@ -373,7 +373,10 @@ func (e *ErrFailedMovingFile) Unwrap() error {
 //
 // Where the rename works by link and remove, the link can succeed and the
 // remove fail: it then returns *ErrFailedRemovingOriginal and the file is there
-// under both names.
+// under both names. The remove takes the name, not the file that was linked: a
+// program that saves src by renaming a new file over it between the link and
+// the remove loses that save, and the old content stays at dst. A system with
+// an atomic no-replace rename has no such step.
 func RenameNoReplace(src, dst string) error {
 	return renameNoReplace(src, dst, false)
 }
@@ -494,7 +497,10 @@ func sameFile(src, dst string) bool {
 // Within one process, opposite calls on one pair (src to dst and dst to src)
 // are serialized by this package's removal guard, so at most one of them
 // deletes. Two processes, or two mounts of one share, can still both delete in
-// a very small window; use the lock package across processes.
+// a very small window; use the lock package across processes. Where the system
+// has no atomic no-replace rename (old kernels, other Unix systems, Linux NFS),
+// a program that saves over src while the move runs can lose that save; see
+// RenameNoReplace.
 //
 // A copy carries content, permission mode and, where the filesystem allows,
 // modification and access times. Nothing else is copied: extended attributes,
@@ -791,7 +797,8 @@ func (f *Flow) publishWithRetry(
 // *ErrFailedRemovingOriginal. If dst changed or vanished, src is kept as
 // [Move] describes.
 //
-// Opposite calls are serialized within one process; see [Move] for the limits.
+// Opposite calls are serialized within one process; see [Move] for the limits,
+// including a save over src where the system has no atomic no-replace rename.
 func (f *Flow) Rename(src, dst string) (string, error) {
 	r, _, err := f.rename(context.Background(), src, dst, false)
 	return r.Path, err
