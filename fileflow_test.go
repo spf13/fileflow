@@ -607,8 +607,8 @@ func TestEqualLargeFiles(t *testing.T) {
 	}
 }
 
-// TestEqualSameInode covers the fast path for two paths that resolve to one
-// file: the same path twice, a hard link, and a symlink.
+// TestEqualSameInode covers two paths that resolve to one file: the same path
+// twice, a hard link, and a symlink.
 func TestEqualSameInode(t *testing.T) {
 	dir := t.TempDir()
 	a := filepath.Join(dir, "a.bin")

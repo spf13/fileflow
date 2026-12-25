@@ -951,18 +951,9 @@ func compare(ctx context.Context, file1, file2 string, h hash.Hash) (bool, os.Fi
 		return false, f1Info, nil
 	}
 
-	// Two paths that resolve to one regular file (a hard link, a symlink, or
-	// the same path twice) are identical by construction: no copy separates
-	// them, so there is nothing to read. The digest path and cancellable path
-	// still read, since they have work of their own to do. Directories are
-	// excluded: two stats of one directory agree, but only reading reports
-	// that dirs have no content. Identity comes from the open descriptions,
-	// which cannot be redirected. sameInodeFunc is the replacement seam for
-	// filesystems whose inode numbers differ for two spellings of one file.
-	if h == nil && ctx.Done() == nil && f1Info.Mode().IsRegular() && sameInodeFunc(f1Info, f2Info) {
-		return true, f1Info, nil
-	}
-
+	// The bytes decide: a same-file shortcut would let a filesystem whose
+	// identity answers cannot be trusted (a Windows server reporting file
+	// index 0 for every file) pass any two same-size files as identical.
 	var r1, r2 io.Reader = f1, f2
 	if ctx.Done() != nil {
 		r1, r2 = ctxReader{ctx, f1}, ctxReader{ctx, f2}
