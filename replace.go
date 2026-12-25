@@ -61,7 +61,7 @@ func (f *Flow) Replace(src, dst string) (string, error) {
 		// The same position on two weak filesystems is only one file when the
 		// bytes match as well; otherwise Replace has a different file to
 		// overwrite, at the same relative path on another share.
-		identical, _, err := compare(context.Background(), src, dst, nil)
+		identical, _, _, err := compare(context.Background(), src, dst, nil)
 		if err != nil {
 			return "", &ErrFailedMovingFile{Err: err, Src: src, Dst: dst}
 		}

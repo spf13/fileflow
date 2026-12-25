@@ -487,7 +487,14 @@ func sameFile(src, dst string) bool {
 // If dst is a separate file with the same bytes, src is deleted and dst stays
 // as it is; src's mode, times and other metadata are lost. If src changed
 // after the comparison, it is kept and dst is returned with an
-// *ErrFailedRemovingOriginal.
+// *ErrFailedRemovingOriginal. If dst changed or vanished, src is kept and the
+// path is empty with an *ErrFailedMovingFile matching ErrContentMismatch: the
+// copy the delete relied on is gone.
+//
+// Within one process, opposite Move or Rename calls on one pair (src to dst
+// and dst to src) are serialized by this package's removal guard, so at most
+// one of them deletes. Two processes, or two mounts of one share, can still both delete in
+// a very small window; use the lock package across processes.
 //
 // A copy carries content, permission mode and, where the filesystem allows,
 // modification and access times. Nothing else is copied: extended attributes,
@@ -577,15 +584,24 @@ type dstEntry struct {
 	size    int64
 }
 
-// resolveDst decides where an operation on src may write. It returns the
-// destination path to use and whether dst already holds content identical
-// to src (in which case no write is needed). When verify is set and dst is
-// identical, sum is src's digest, computed during the comparison. info is the
-// Stat of the opened source when dst held a regular file to compare, so a
-// caller that deduplicates and then deletes src can check it first.
-func (f *Flow) resolveDst(ctx context.Context, src, dst string, verify bool) (path string, identical bool, sum Digest, info os.FileInfo, err error) {
+// published is what publishWithRetry produced: the Result, the opened source's
+// Stat taken before its first byte was read (nil when src itself was renamed),
+// an identical destination's Stat, and the removal claim taken just before the
+// publish, for a caller that deletes src.
+type published struct {
+	result  Result
+	src     os.FileInfo
+	dst     os.FileInfo
+	release func()
+}
+
+// resolveDst decides where an operation on src may write. srcInfo and dstInfo
+// are the Stats of the two opened files when dst held a regular file to
+// compare, so a caller that deduplicates and then deletes src can check both
+// first.
+func (f *Flow) resolveDst(ctx context.Context, src, dst string, verify bool) (path string, identical bool, sum Digest, srcInfo, dstInfo os.FileInfo, err error) {
 	if src == dst {
-		return "", false, sum, nil, ErrSameFile
+		return "", false, sum, nil, nil, ErrSameFile
 	}
 	// One Lstat of dst decides the common cases: an absent destination is
 	// free and cannot be the same file, a regular file reuses that stat for
@@ -595,19 +611,19 @@ func (f *Flow) resolveDst(ctx context.Context, src, dst string, verify bool) (pa
 	d := lstatDstFunc(src, dst)
 	if !d.exists {
 		// Missing or inaccessible: nothing to dedup against or name around.
-		return dst, false, sum, nil, nil
+		return dst, false, sum, nil, nil, nil
 	}
 	if d.same || (d.symlink && sameFile(src, dst)) {
-		return "", false, sum, nil, ErrSameFile
+		return "", false, sum, nil, nil, ErrSameFile
 	}
 	if d.regular {
 		var h hash.Hash
 		if verify {
 			h = sha256.New()
 		}
-		same, srcInfo, err := compare(ctx, src, dst, h)
+		same, srcInfo, dstInfo, err := compare(ctx, src, dst, h)
 		if err != nil {
-			return "", false, sum, nil, fmt.Errorf("checking file identity: %w", err)
+			return "", false, sum, nil, nil, fmt.Errorf("checking file identity: %w", err)
 		}
 		if same {
 			// With AllowOverwriteFallback on, an empty destination is never a
@@ -620,14 +636,17 @@ func (f *Flow) resolveDst(ctx context.Context, src, dst string, verify bool) (pa
 				// Identical bytes are a reason to keep dst and drop src only
 				// if the two paths are shown to be different entries. Where
 				// inode numbers cannot show that (a share spelling one name
-				// two ways), removing src would remove the only copy.
-				if sameEntry(src, dst, d.same) {
-					return "", false, sum, nil, ErrSameFile
+				// two ways), removing src would remove the only copy. The
+				// opened pair decides, not the Lstat above: a destination
+				// replaced since then is a different entry, and the pair the
+				// deletion is checked against is the one the bytes came from.
+				if sameEntry(src, dst, srcInfo != nil && dstInfo != nil && sameInodeFunc(srcInfo, dstInfo)) {
+					return "", false, sum, nil, nil, ErrSameFile
 				}
 				if h != nil {
 					h.Sum(sum[:0])
 				}
-				return dst, true, sum, srcInfo, nil
+				return dst, true, sum, srcInfo, dstInfo, nil
 			}
 		}
 	}
@@ -635,9 +654,9 @@ func (f *Flow) resolveDst(ctx context.Context, src, dst string, verify bool) (pa
 	// special file: an occupied name for FindAvailableName to resolve.
 	path, err = f.findAvailableName(dst)
 	if err != nil {
-		return "", false, sum, nil, fmt.Errorf("finding available name: %w", err)
+		return "", false, sum, nil, nil, fmt.Errorf("finding available name: %w", err)
 	}
-	return path, false, sum, nil, nil
+	return path, false, sum, nil, nil, nil
 }
 
 // Rename attempts to rename a file from src to dst, handling naming conflicts.
@@ -653,41 +672,55 @@ func Rename(src, dst string) (string, error) {
 // directory it is about to publish into. When verify is set, the Result's
 // digest comes from the identical-destination comparison or from stage.
 //
-// It returns the Stat of the opened source, taken before its first byte was
-// read, when the source's content was read: from the identical-destination
-// comparison or from stage. The Stat is nil when src was itself renamed into
-// place, and a caller that deletes src otherwise checks it first.
+// claim, when non-nil, is called with the resolved destination and the source's
+// Stat immediately before each publish attempt, and returns the function that
+// releases the claim. The claim is released before a retry and on every error;
+// on success it travels in published.release for the caller to drop once the
+// source is gone. Taking it here, after conflict resolution, keeps a claim off
+// the caller's FindAvailableName and Progress calls.
 func (f *Flow) publishWithRetry(
 	ctx context.Context,
 	src, dst string,
 	verify bool,
 	stage func(dst string) (stagedPath string, sum Digest, info os.FileInfo, cleanup func(), err error),
-) (Result, os.FileInfo, error) {
+	claim func(dst string, info os.FileInfo) (release func(), err error),
+) (p published, err error) {
 	var staged string
 	var sum Digest
 	var info os.FileInfo
 	var cleanup func()
+	var held func()
 	defer func() {
 		if cleanup != nil {
 			cleanup()
 		}
+		if held != nil {
+			// Not handed to the caller: the claim must not outlive this call.
+			held()
+		}
 	}()
 
 	for range maxIncrementAttempts {
-		path, identical, dupSum, dupInfo, err := f.resolveDst(ctx, src, dst, verify)
-		if err != nil {
-			if errors.Is(err, ErrSameFile) {
-				return Result{}, nil, err
+		path, identical, dupSum, dupInfo, dupDstInfo, rerr := f.resolveDst(ctx, src, dst, verify)
+		if rerr != nil {
+			if errors.Is(rerr, ErrSameFile) {
+				return published{}, rerr
 			}
-			return Result{}, nil, &ErrFailedMovingFile{Err: err, Src: src, Dst: dst}
+			return published{}, &ErrFailedMovingFile{Err: rerr, Src: src, Dst: dst}
 		}
 		if identical {
-			return Result{Path: dst, Digest: dupSum}, dupInfo, nil
+			return published{result: Result{Path: dst, Digest: dupSum}, src: dupInfo, dst: dupDstInfo}, nil
 		}
 		if staged == "" {
 			staged, sum, info, cleanup, err = stage(path)
 			if err != nil {
-				return Result{}, nil, &ErrFailedMovingFile{Err: err, Src: src, Dst: path}
+				return published{}, &ErrFailedMovingFile{Err: err, Src: src, Dst: path}
+			}
+		}
+		if claim != nil {
+			held, err = claim(path, info)
+			if err != nil {
+				return published{}, &ErrFailedMovingFile{Err: err, Src: src, Dst: path}
 			}
 		}
 
@@ -700,7 +733,7 @@ func (f *Flow) publishWithRetry(
 			// is never retried.
 			if dir := filepath.Dir(path); !taken(dir) {
 				if mkErr := f.makeDir(dir); mkErr != nil {
-					return Result{}, nil, &ErrFailedMovingFile{Err: mkErr, Src: src, Dst: path}
+					return published{}, &ErrFailedMovingFile{Err: mkErr, Src: src, Dst: path}
 				}
 				err = renamePublish(staged, path, f.AllowOverwriteFallback)
 			}
@@ -709,31 +742,39 @@ func (f *Flow) publishWithRetry(
 			// Whether or not the retry above ran, the destination name was,
 			// or may have been, created. The caller gets the source and the
 			// exact name used, never the staged temporary file.
-			return Result{}, nil, &ErrFailedMovingFile{Err: err, Src: src, Dst: path}
+			return published{}, &ErrFailedMovingFile{Err: err, Src: src, Dst: path}
 		}
 		if err == nil {
 			// The entry is published; syncing the parent is best-effort
 			// durability that cannot be rolled back. A failure here must not
 			// report a completed publish as failed.
 			_ = syncDir(filepath.Dir(path))
-			return Result{Path: path, Digest: sum}, info, nil
+			p = published{result: Result{Path: path, Digest: sum}, src: info, release: held}
+			held = nil
+			return p, nil
 		}
 		var rmErr *ErrFailedRemovingOriginal
 		if errors.As(err, &rmErr) {
 			// The file landed at path but src could not be removed. renameNoReplace
 			// reports this where its link and remove are two steps.
-			return Result{Path: path, Digest: sum}, info, err
+			return published{result: Result{Path: path, Digest: sum}, src: info}, err
 		}
 		if errors.Is(err, fs.ErrExist) {
 			// A concurrent writer took the name; resolve again. A staged copy
 			// is reused, so no second source check runs here: the check before
 			// the delete covers a source that changed after it was staged.
+			// Nothing may wait on the claim while the conflict is resolved
+			// again, so it is released first.
+			if held != nil {
+				held()
+				held = nil
+			}
 			continue
 		}
-		return Result{}, nil, &ErrFailedMovingFile{Err: err, Src: src, Dst: path}
+		return published{}, &ErrFailedMovingFile{Err: err, Src: src, Dst: path}
 	}
 
-	return Result{}, nil, &ErrFailedMovingFile{Err: ErrMaxAttemptsReached, Src: src, Dst: dst}
+	return published{}, &ErrFailedMovingFile{Err: ErrMaxAttemptsReached, Src: src, Dst: dst}
 }
 
 // Rename attempts to rename a file from src to dst, handling naming conflicts.
@@ -747,7 +788,10 @@ func (f *Flow) publishWithRetry(
 // If dst is a separate file with the same bytes, src is deleted and dst stays
 // as it is; src's mode, times and other metadata are lost. If src changed
 // after the comparison, it is kept and dst is returned with an
-// *ErrFailedRemovingOriginal.
+// *ErrFailedRemovingOriginal. If dst changed or vanished, src is kept as
+// [Move] describes.
+//
+// Opposite calls are serialized within one process; see [Move] for the limits.
 func (f *Flow) Rename(src, dst string) (string, error) {
 	r, _, err := f.rename(context.Background(), src, dst, false)
 	return r.Path, err
@@ -756,22 +800,23 @@ func (f *Flow) Rename(src, dst string) (string, error) {
 // rename is Rename, honouring ctx while comparing against an existing
 // destination. renamed reports that src was renamed rather than deduplicated
 // against an identical destination; when verify is set the dedup Result
-// carries src's digest. Deduplication deletes src, so it checks the source
-// first, exactly as a move across filesystems does.
-func (f *Flow) rename(ctx context.Context, src, dst string, verify bool) (r Result, renamed bool, err error) {
+// carries src's digest. Deduplication deletes src, so it proves both files
+// first: the destination, then the source, as a move across filesystems does.
+func (f *Flow) rename(ctx context.Context, src, dst string, verify bool) (Result, bool, error) {
 	if err := f.validateRegularFile(src, dst); err != nil {
 		return Result{}, false, err
 	}
-	r, info, err := f.publishWithRetry(ctx, src, dst, verify, func(string) (string, Digest, os.FileInfo, func(), error) {
+	p, err := f.publishWithRetry(ctx, src, dst, verify, func(string) (string, Digest, os.FileInfo, func(), error) {
 		return src, Digest{}, nil, nil, nil
-	})
+	}, nil)
 	if err != nil {
-		return r, true, err
+		return p.result, true, err
 	}
-	if info != nil {
-		return r, false, removeSource(src, info)
+	if p.src != nil {
+		r, err := removeDedupSource(ctx, p.result, src, p.src, p.dst)
+		return r, false, err
 	}
-	return r, true, nil
+	return p.result, true, nil
 }
 
 // removeSource deletes src after checking that it still is the file that was
@@ -797,6 +842,26 @@ func removeSource(src string, info os.FileInfo) error {
 	return nil
 }
 
+// removeDedupSource deletes src, whose bytes dst already holds, after proving
+// dst still names the file the comparison read. Both files are claimed first;
+// see [Move] for what the guard covers. res is the path to report when only the
+// source could not be removed; a destination that no longer holds the copy
+// empties it, because nothing is committed.
+func removeDedupSource(ctx context.Context, res Result, src string, srcInfo, dstInfo os.FileInfo) (Result, error) {
+	unlock, err := lockRemove(ctx, []string{src, res.Path}, []os.FileInfo{srcInfo, dstInfo})
+	if err != nil {
+		return Result{}, &ErrFailedMovingFile{Err: err, Src: src, Dst: res.Path}
+	}
+	defer unlock()
+	if err := requireSamePath(res.Path, dstInfo); err != nil {
+		return Result{}, &ErrFailedMovingFile{Err: err, Src: src, Dst: res.Path}
+	}
+	if err := removeSource(src, srcInfo); err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
 // fileMove moves a file across filesystems by copy + remove; see moveByCopy.
 func (f *Flow) fileMove(ctx context.Context, src, dst string) (string, error) {
 	r, err := f.moveByCopy(ctx, src, dst)
@@ -805,20 +870,36 @@ func (f *Flow) fileMove(ctx context.Context, src, dst string) (string, error) {
 
 // moveByCopy moves a file across filesystems by copy + remove. src is removed
 // only after the copy, verified when f.Verify is set, is published, and only if
-// it is still the file that was read.
+// it is still the file that was read. src is claimed from just before each
+// publish attempt until it is removed, so an opposite call in this process
+// cannot delete the published copy in between; the claim is released before a
+// retry and while the caller's own code runs. A destination that already held
+// the bytes is proved again before src is deleted, as the same-filesystem
+// rename does.
 func (f *Flow) moveByCopy(ctx context.Context, src, dst string) (Result, error) {
-	r, info, err := f.copyResult(ctx, src, dst, func(info os.FileInfo) error {
+	p, err := f.copyResult(ctx, src, dst, func(info os.FileInfo) error {
 		return requireSamePath(src, info)
+	}, func(_ string, info os.FileInfo) (func(), error) {
+		return lockRemove(ctx, []string{src}, []os.FileInfo{info})
 	})
 	if err != nil {
-		// r carries the destination path whenever the copy is in place, and is
-		// empty for every error before publishing.
-		return r, err
+		// p.result carries the destination path whenever the copy is in place,
+		// and is empty for every error before publishing.
+		return p.result, err
 	}
-	if err := removeSource(src, info); err != nil {
-		return r, err
+	if p.release != nil {
+		// The publish is committed: hold the claim until the source is gone.
+		defer p.release()
 	}
-	return r, nil
+	if p.dst != nil {
+		// No claim was taken: an identical destination answered before the
+		// publish step, and the dedup delete claims the pair itself.
+		return removeDedupSource(ctx, p.result, src, p.src, p.dst)
+	}
+	if err := removeSource(src, p.src); err != nil {
+		return p.result, err
+	}
+	return p.result, nil
 }
 
 // taken reports whether anything, including a directory or a dangling
@@ -896,14 +977,14 @@ func Equal(file1, file2 string) (bool, error) {
 
 // equal is Equal but stops reading when ctx is done.
 func equal(ctx context.Context, file1, file2 string) (bool, error) {
-	same, _, err := compare(ctx, file1, file2, nil)
+	same, _, _, err := compare(ctx, file1, file2, nil)
 	return same, err
 }
 
 // compare is equal, additionally writing the bytes read from file1 to h when
 // h is non-nil. When the files are identical, h has seen all of file1. It
-// returns the Stat of the opened file1, taken before its first byte is read, so
-// a caller that deletes file1 can check it first. It returns a nil Stat when the
+// returns the Stat of each opened file, taken before its first byte was read,
+// so a caller that deletes one can check both first. Both are nil when the
 // sizes answered the question before either file was opened.
 //
 // The path stats answer a differing size before anything is opened: a
@@ -912,43 +993,43 @@ func equal(ctx context.Context, file1, file2 string) (bool, error) {
 // block. Both sizes are then compared again on the open files, because the
 // path stats can go stale when a file is replaced between the stat and the
 // open, and the open source's Stat is the reference the caller checks.
-func compare(ctx context.Context, file1, file2 string, h hash.Hash) (bool, os.FileInfo, error) {
+func compare(ctx context.Context, file1, file2 string, h hash.Hash) (same bool, file1Info, file2Info os.FileInfo, err error) {
 	pathStat1, err := os.Stat(file1)
 	if err != nil {
-		return false, nil, fmt.Errorf("stat file1: %w", err)
+		return false, nil, nil, fmt.Errorf("stat file1: %w", err)
 	}
 	pathStat2, err := os.Stat(file2)
 	if err != nil {
-		return false, nil, fmt.Errorf("stat file2: %w", err)
+		return false, nil, nil, fmt.Errorf("stat file2: %w", err)
 	}
 	if pathStat1.Size() != pathStat2.Size() {
-		return false, nil, nil
+		return false, nil, nil, nil
 	}
 
 	f1, err := os.Open(file1)
 	if err != nil {
-		return false, nil, fmt.Errorf("opening first file: %w", err)
+		return false, nil, nil, fmt.Errorf("opening first file: %w", err)
 	}
 	defer func() { _ = f1.Close() }() // read-only; nothing to flush
 	noCache(f1)
 
 	f2, err := os.Open(file2)
 	if err != nil {
-		return false, nil, fmt.Errorf("opening second file: %w", err)
+		return false, nil, nil, fmt.Errorf("opening second file: %w", err)
 	}
 	defer func() { _ = f2.Close() }()
 	noCache(f2)
 
 	f1Info, err := f1.Stat()
 	if err != nil {
-		return false, nil, fmt.Errorf("stat file1: %w", err)
+		return false, nil, nil, fmt.Errorf("stat file1: %w", err)
 	}
 	f2Info, err := f2.Stat()
 	if err != nil {
-		return false, nil, fmt.Errorf("stat file2: %w", err)
+		return false, nil, nil, fmt.Errorf("stat file2: %w", err)
 	}
 	if f1Info.Size() != f2Info.Size() {
-		return false, f1Info, nil
+		return false, f1Info, f2Info, nil
 	}
 
 	// The bytes decide: a same-file shortcut would let a filesystem whose
@@ -961,8 +1042,8 @@ func compare(ctx context.Context, file1, file2 string, h hash.Hash) (bool, os.Fi
 	if h != nil {
 		r1 = io.TeeReader(r1, h)
 	}
-	same, err := readersEqual(r1, r2, f1Info.Size())
-	return same, f1Info, err
+	same, err = readersEqual(r1, r2, f1Info.Size())
+	return same, f1Info, f2Info, err
 }
 
 // ctxReader fails reads with ctx's error once ctx is done.
@@ -1086,21 +1167,21 @@ func (f *Flow) CopyContext(ctx context.Context, src, dst string) (string, error)
 // CopyResult is like CopyContext but returns a Result, which carries the
 // copied content's digest when f.Verify is set.
 func (f *Flow) CopyResult(ctx context.Context, src, dst string) (Result, error) {
-	r, _, err := f.copyResult(ctx, src, dst, nil)
-	return r, err
+	p, err := f.copyResult(ctx, src, dst, nil, nil)
+	return p.result, err
 }
 
-// copyResult is CopyResult, also reporting the Stat of the opened source, taken
-// before its first byte was read, so a caller that then deletes src can check
-// it first. check, when non-nil, runs at the end of staging while the source is
-// still open; an error removes the staging file and publishes nothing. Copy
-// passes nil: a copy leaves its source alone whatever happens to it.
-func (f *Flow) copyResult(ctx context.Context, src, dst string, check func(os.FileInfo) error) (Result, os.FileInfo, error) {
+// copyResult is CopyResult, also reporting what publishWithRetry produced.
+// check, when non-nil, runs at the end of staging while the source is still
+// open; an error removes the staging file and publishes nothing. Copy passes
+// nil for check and claim: a copy leaves its source alone whatever happens to
+// it.
+func (f *Flow) copyResult(ctx context.Context, src, dst string, check func(os.FileInfo) error, claim func(dst string, info os.FileInfo) (func(), error)) (published, error) {
 	if err := ctx.Err(); err != nil {
-		return Result{}, nil, &ErrFailedMovingFile{Err: err, Src: src, Dst: dst}
+		return published{}, &ErrFailedMovingFile{Err: err, Src: src, Dst: dst}
 	}
 	if err := f.validateRegularFile(src, dst); err != nil {
-		return Result{}, nil, err
+		return published{}, err
 	}
 	return f.publishWithRetry(ctx, src, dst, f.Verify, func(dst string) (string, Digest, os.FileInfo, func(), error) {
 		tmpName, sum, info, err := f.copyToTemp(ctx, src, filepath.Dir(dst), check)
@@ -1112,7 +1193,7 @@ func (f *Flow) copyResult(ctx context.Context, src, dst string, check func(os.Fi
 			return "", sum, nil, nil, err
 		}
 		return tmpName, sum, info, func() { removeTemp(tmpName) }, nil
-	})
+	}, claim)
 }
 
 // copyToTemp copies src to a new temporary file in dir, preserving src's
