@@ -423,6 +423,7 @@ func main() {
 | [Afero](https://afero.spf13.com) | Filesystem abstraction that makes file code testable |
 | [FileFlow](https://fileflow.spf13.com) | Safe, atomic move, copy, and replace primitives (this repo) |
 | [Pathologize](https://pathologize.spf13.com) | Safe file names and paths from untrusted input, on every OS |
+| [Molt](https://molt.spf13.com) | Signed self-updates for Go programs |
 
 ## License
 
