@@ -18,6 +18,7 @@ package fileflow
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -567,4 +568,117 @@ func TestRemoveVerifiedSourceDriftBetweenProofs(t *testing.T) {
 		t.Fatalf("RemoveVerified with source drift between proofs = %v; want ErrContentMismatch", err)
 	}
 	assertContents(t, src, []byte("bbbb"))
+}
+
+// TestRemoveVerifiedOpposite proves two identical files against each other in
+// both directions at once: at most one call may delete, and the other keeps its
+// source.
+func TestRemoveVerifiedOpposite(t *testing.T) {
+	bothGone, bothOK := oppositeRounds(t, 8<<20, 50, 0, func(src, dst string) error {
+		return RemoveVerified(src, dst)
+	})
+	if bothGone > 0 {
+		t.Fatalf("both copies gone in %d of 50 rounds; both calls returned nil in %d", bothGone, bothOK)
+	}
+}
+
+// TestMoveByCopyRemoveVerifiedBetweenPublishAndRemove removes the published
+// copy with RemoveVerified while the cross-filesystem move still holds its
+// source: the move must win, so a copy survives.
+func TestMoveByCopyRemoveVerifiedBetweenPublishAndRemove(t *testing.T) {
+	testCopyAgainstVerified(t, func(src, dst string) error {
+		var f Flow
+		r, err := f.moveByCopy(context.Background(), src, dst)
+		if err != nil {
+			return err
+		}
+		if r.Path != dst {
+			t.Errorf("moveByCopy path = %q; want %q", r.Path, dst)
+		}
+		return nil
+	})
+}
+
+// TestReplaceByCopyRemoveVerifiedBetweenPublishAndRemove is the same race on
+// Replace's cross-filesystem path.
+func TestReplaceByCopyRemoveVerifiedBetweenPublishAndRemove(t *testing.T) {
+	testCopyAgainstVerified(t, func(src, dst string) error {
+		if _, err := new(Flow).replaceByCopy(src, dst); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+// testCopyAgainstVerified runs copyTo(src, dst) with its removal held, starts
+// RemoveVerified(dst, src) during that window, and checks that the copy
+// survives.
+func testCopyAgainstVerified(t *testing.T, copyTo func(src, dst string) error) {
+	t.Helper()
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "src.bin"), filepath.Join(dir, "dst.bin")
+	data := raceData(8 << 10)
+	writeFixture(t, src, data)
+
+	entered, release := holdRemoval(t, src)
+	copied := make(chan error, 1)
+	go func() { copied <- copyTo(src, dst) }()
+	<-entered
+
+	verified := make(chan error, 1)
+	go func() { verified <- RemoveVerified(dst, src) }()
+	select {
+	case err := <-verified:
+		t.Fatalf("RemoveVerified finished while the copy held its removal: %v", err)
+	case <-time.After(2 * time.Second):
+	}
+	close(release)
+	if err := <-copied; err != nil {
+		t.Fatalf("the copy = %v; want nil", err)
+	}
+	if err := <-verified; !errors.Is(err, ErrContentMismatch) {
+		t.Fatalf("RemoveVerified against a deleted destination = %v; want ErrContentMismatch", err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("the published copy = %q, %v; want %d bytes", got, err, len(data))
+	}
+	if !gone(src) {
+		t.Fatal("the copy did not delete its source")
+	}
+}
+
+// TestMoveAgainstRemoveVerified moves a and verifies b at the same time: the
+// losing call keeps its source because the other proof deleted it.
+func TestMoveAgainstRemoveVerified(t *testing.T) {
+	dir := t.TempDir()
+	data := raceData(8 << 10)
+	a, b := filepath.Join(dir, "a.bin"), filepath.Join(dir, "b.bin")
+	writeFixture(t, a, data)
+	writeFixture(t, b, data)
+
+	entered, release := holdRemoval(t, a)
+	first := make(chan error, 1)
+	go func() {
+		_, err := Move(a, b)
+		first <- err
+	}()
+	<-entered
+
+	verified := make(chan error, 1)
+	go func() { verified <- RemoveVerified(b, a) }()
+	select {
+	case err := <-verified:
+		t.Fatalf("RemoveVerified finished while the move held its removal: %v", err)
+	case <-time.After(2 * time.Second):
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatalf("Move(a, b) = %v; want nil", err)
+	}
+	if err := <-verified; !errors.Is(err, ErrContentMismatch) {
+		t.Fatalf("RemoveVerified against a deleted destination = %v; want ErrContentMismatch", err)
+	}
+	if got := readFixture(t, b); !bytes.Equal(got, data) {
+		t.Fatal("the surviving copy lost bytes")
+	}
 }

@@ -85,11 +85,25 @@ func (f *Flow) Replace(src, dst string) (string, error) {
 
 // replaceByCopy is the cross-filesystem path of Replace: it stages a synced
 // copy of src in dst's directory, publishes it over dst, and removes src once
-// it is shown to still be the file that was read. Unexported so tests can
-// exercise it without a second filesystem.
+// it is shown to still be the file that was read. src is claimed from just
+// before the publish until it is removed, so an opposite call in this process
+// cannot delete the published copy in between. Unexported so tests can exercise
+// it without a second filesystem.
 func (f *Flow) replaceByCopy(src, dst string) (string, error) {
-	check := func(info os.FileInfo) error { return requireSamePath(src, info) }
-	tmp, _, sourceInfo, err := f.copyToTemp(context.Background(), src, filepath.Dir(dst), check)
+	var unlock func()
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
+	tmp, _, sourceInfo, err := f.copyToTemp(context.Background(), src, filepath.Dir(dst), func(info os.FileInfo) error {
+		if err := requireSamePath(src, info); err != nil {
+			return err
+		}
+		u, err := lockRemove(context.Background(), []string{src}, []os.FileInfo{info})
+		unlock = u
+		return err
+	})
 	if err != nil {
 		// The staging file is already gone: copyToTemp removes it.
 		return "", &ErrFailedMovingFile{Err: err, Src: src, Dst: dst}

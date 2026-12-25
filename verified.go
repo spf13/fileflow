@@ -18,6 +18,7 @@ package fileflow
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -180,6 +181,9 @@ func SameSnapshot(a, b os.FileInfo) bool {
 // Use it where deleting the original is only safe once a copy is known good:
 // RemoveVerified turns that premise into a checked precondition instead of a
 // convention.
+//
+// Opposite calls on one pair are serialized within one process; see [Move] for
+// the limits.
 func RemoveVerified(src string, dests ...string) error {
 	if len(dests) == 0 {
 		return fmt.Errorf("%w: no copy of %s to verify", ErrContentMismatch, src)
@@ -205,6 +209,22 @@ func RemoveVerified(src string, dests ...string) error {
 		}
 		destInfos[i] = d
 	}
+	// Claim the source and every destination across the checks and the delete:
+	// two opposite calls that proved the same pair must not both delete, and a
+	// Move deleting one of these files in this process must wait.
+	paths := make([]string, 0, len(dests)+1)
+	infos := make([]os.FileInfo, 0, len(dests)+1)
+	paths = append(paths, src)
+	infos = append(infos, srcInfo)
+	for i, dest := range dests {
+		paths = append(paths, dest)
+		infos = append(infos, destInfos[i])
+	}
+	unlock, err := lockRemove(context.Background(), paths, infos)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	testHookBeforeVerifiedRemove()
 	for i, dest := range dests {
 		if err := requireSamePath(dest, destInfos[i]); err != nil {

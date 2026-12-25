@@ -491,9 +491,9 @@ func sameFile(src, dst string) bool {
 // path is empty with an *ErrFailedMovingFile matching ErrContentMismatch: the
 // copy the delete relied on is gone.
 //
-// Within one process, opposite Move or Rename calls on one pair (src to dst
-// and dst to src) are serialized by this package's removal guard, so at most
-// one of them deletes. Two processes, or two mounts of one share, can still both delete in
+// Within one process, opposite calls on one pair (src to dst and dst to src)
+// are serialized by this package's removal guard, so at most one of them
+// deletes. Two processes, or two mounts of one share, can still both delete in
 // a very small window; use the lock package across processes.
 //
 // A copy carries content, permission mode and, where the filesystem allows,
