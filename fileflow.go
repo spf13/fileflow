@@ -1253,8 +1253,17 @@ func copyData(ctx context.Context, dst io.Writer, src io.Reader, total int64, pr
 // buffer, so a reader or writer with WriteTo or ReadFrom cannot shrink the
 // requests: that matters on a network filesystem, where each request is a round
 // trip.
+//
+// total sizes the buffer when the file is smaller than a chunk: one byte more
+// than the file, so a read that fills it shows that total was too small. The
+// rest then gets full chunks, as does a total of 0 or less, which some
+// filesystems report for a file that has content.
 func copyChunked(ctx context.Context, dst io.Writer, src io.Reader, total int64, progress func(done, total int64)) (int64, error) {
-	buf := make([]byte, copyChunkSize)
+	size := int64(copyChunkSize)
+	if total > 0 && total < copyChunkSize {
+		size = total + 1
+	}
+	buf := make([]byte, size)
 	var done int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -1279,6 +1288,9 @@ func copyChunked(ctx context.Context, dst io.Writer, src io.Reader, total int64,
 		}
 		if rerr != nil {
 			return done, rerr
+		}
+		if n == len(buf) && n < copyChunkSize {
+			buf = make([]byte, copyChunkSize)
 		}
 	}
 }

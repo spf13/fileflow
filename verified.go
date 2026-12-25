@@ -287,11 +287,12 @@ func VerifiedPrefix(src, dest *os.File) (int64, error) {
 // compareBytes reads n bytes from each reader and returns ErrContentMismatch
 // at the first difference. A short read is an error, never a match.
 func compareBytes(a, b io.Reader, n int64) error {
-	if n == 0 {
+	if n <= 0 {
 		return nil
 	}
-	bufA := make([]byte, verifyChunkSize)
-	bufB := make([]byte, verifyChunkSize)
+	size := min(n, verifyChunkSize)
+	bufA := make([]byte, size)
+	bufB := make([]byte, size)
 	for n > 0 {
 		chunk := min(n, verifyChunkSize)
 		if _, err := io.ReadFull(a, bufA[:chunk]); err != nil {

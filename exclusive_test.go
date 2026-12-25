@@ -412,11 +412,13 @@ func TestCopyExclusiveSameFileByUnicodeName(t *testing.T) {
 }
 
 type countingReader struct {
-	r   io.Reader
-	max int
+	r     io.Reader
+	max   int
+	calls int
 }
 
 func (c *countingReader) Read(p []byte) (int, error) {
+	c.calls++
 	if len(p) > c.max {
 		c.max = len(p)
 	}
@@ -464,6 +466,89 @@ func TestCopyChunkedRequestSize(t *testing.T) {
 	}
 	if progressCalls != 4 {
 		t.Errorf("progress calls = %d; want 4", progressCalls)
+	}
+}
+
+// TestCopyChunkedReadCalls pins the number of reads. The size passed in only
+// chooses the buffer: a true size costs no extra read, an unknown one (0 or
+// less) keeps full chunks, and one that is too small costs one short read before
+// full chunks start.
+func TestCopyChunkedReadCalls(t *testing.T) {
+	const chunk = copyChunkSize
+	tests := []struct {
+		name        string
+		size, total int64
+		calls       int
+	}{
+		{"empty", 0, 0, 1},
+		{"1 byte", 1, 1, 2},
+		{"4 KiB", 4096, 4096, 2},
+		{"chunk minus 1", chunk - 1, chunk - 1, 2},
+		{"one chunk", chunk, chunk, 2},
+		{"chunk plus 1", chunk + 1, chunk + 1, 3},
+		{"3 MiB", 3 * chunk, 3 * chunk, 4},
+		{"size reported as 0", 3 * chunk, 0, 4},
+		{"negative size", 3 * chunk, -1, 4},
+		{"grew from 4 KiB", 3 * chunk, 4096, 5},
+		{"grew by 1 byte", 4097, 4096, 2},
+		{"shrank to 4 KiB", 4096, 3 * chunk, 2},
+		{"shrank to 1 byte", 1, 4096, 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := bytes.Repeat([]byte("0123456789a"), int(tt.size)/11+1)[:tt.size]
+			cr := &countingReader{r: bytes.NewReader(data)}
+			var got bytes.Buffer
+			n, err := copyChunked(context.Background(), &got, cr, tt.total, nil)
+			if err != nil || n != tt.size {
+				t.Fatalf("copyChunked() = %d, %v; want %d, nil", n, err, tt.size)
+			}
+			if !bytes.Equal(got.Bytes(), data) {
+				t.Error("copied bytes differ from the source")
+			}
+			if cr.calls != tt.calls {
+				t.Errorf("read calls = %d; want %d", cr.calls, tt.calls)
+			}
+		})
+	}
+}
+
+// TestCopyExclusiveSourceResized changes the source's size after its first
+// chunk was read: the copy must fail and leave both files in place.
+func TestCopyExclusiveSourceResized(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		from, to int64
+	}{
+		{"small file grows", 4096, 3 * copyChunkSize},
+		{"large file shrinks", 3 * copyChunkSize, 4096},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			src := filepath.Join(dir, "src.bin")
+			dst := filepath.Join(dir, "dst.bin")
+			writeSizedFixture(t, src, int(tt.from))
+
+			resized := false
+			f := Flow{Progress: func(_, _ int64) {
+				if resized {
+					return
+				}
+				resized = true
+				if err := os.Truncate(src, tt.to); err != nil {
+					t.Fatal(err)
+				}
+			}}
+			sum, err := f.CopyExclusive(context.Background(), src, dst)
+			if !errors.Is(err, ErrDigestMismatch) || sum != (Digest{}) {
+				t.Fatalf("CopyExclusive() = %v, %v; want the zero Digest, ErrDigestMismatch", sum, err)
+			}
+			for _, path := range []string{src, dst} {
+				if _, err := os.Lstat(path); err != nil {
+					t.Errorf("file is gone: %v", err)
+				}
+			}
+		})
 	}
 }
 

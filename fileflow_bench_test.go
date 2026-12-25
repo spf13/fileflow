@@ -150,6 +150,48 @@ func BenchmarkEqualLarge(b *testing.B) { benchEqualPair(b, 64<<20, false) }
 // final byte.
 func BenchmarkEqualMismatch(b *testing.B) { benchEqualPair(b, 1<<20, true) }
 
+// benchVerified benchmarks op over a 4 KiB source and its copy. When consumed
+// is set op deletes the source, which is written again outside the timer.
+func benchVerified(b *testing.B, consumed bool, op func(src, dst string) error) {
+	b.Helper()
+	tmpDir := b.TempDir()
+	src := filepath.Join(tmpDir, "src.bin")
+	dst := filepath.Join(tmpDir, "dst.bin")
+	data := make([]byte, 4<<10)
+	if _, err := rand.Read(data); err != nil {
+		b.Fatal(err)
+	}
+	for _, path := range []string{src, dst} {
+		if err := os.WriteFile(path, data, 0644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for b.Loop() {
+		if err := op(src, dst); err != nil {
+			b.Fatal(err)
+		}
+		if consumed {
+			b.StopTimer()
+			if err := os.WriteFile(src, data, 0644); err != nil {
+				b.Fatal(err)
+			}
+			b.StartTimer()
+		}
+	}
+}
+
+// BenchmarkVerifyCopySmall measures the proof of a 4 KiB copy.
+func BenchmarkVerifyCopySmall(b *testing.B) { benchVerified(b, false, VerifyCopy) }
+
+// BenchmarkRemoveVerifiedSmall measures the proof and the delete of a 4 KiB
+// source.
+func BenchmarkRemoveVerifiedSmall(b *testing.B) {
+	benchVerified(b, true, func(src, dst string) error { return RemoveVerified(src, dst) })
+}
+
 func BenchmarkReplace(b *testing.B) {
 	tmpDir := b.TempDir()
 	dst := filepath.Join(tmpDir, "dst.bin")

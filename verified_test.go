@@ -17,11 +17,13 @@ limitations under the License.
 package fileflow
 
 import (
+	"bytes"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -320,6 +322,43 @@ func TestVerifyCopy(t *testing.T) {
 	}
 	if err := VerifyCopy(src, dst); !errors.Is(err, ErrContentMismatch) {
 		t.Fatalf("VerifyCopy of different bytes = %v; want ErrContentMismatch", err)
+	}
+}
+
+// TestCompareBytes covers the sizes around one chunk: equal files match with no
+// extra read, and a difference in the last byte or a missing one is an error.
+func TestCompareBytes(t *testing.T) {
+	for _, tt := range []struct{ size, calls int }{
+		{0, 0},
+		{1, 1},
+		{4096, 1},
+		{verifyChunkSize - 1, 1},
+		{verifyChunkSize, 1},
+		{verifyChunkSize + 1, 2},
+		{3 * verifyChunkSize, 3},
+	} {
+		t.Run(strconv.Itoa(tt.size), func(t *testing.T) {
+			data := bytes.Repeat([]byte("0123456789a"), tt.size/11+1)[:tt.size]
+			a := &countingReader{r: bytes.NewReader(data)}
+			b := &countingReader{r: bytes.NewReader(data)}
+			if err := compareBytes(a, b, int64(tt.size)); err != nil {
+				t.Fatalf("compareBytes() of equal bytes: %v", err)
+			}
+			if a.calls != tt.calls || b.calls != tt.calls {
+				t.Errorf("read calls = %d and %d; want %d each", a.calls, b.calls, tt.calls)
+			}
+			if tt.size == 0 {
+				return
+			}
+			other := bytes.Clone(data)
+			other[tt.size-1] ^= 0xff
+			if err := compareBytes(bytes.NewReader(data), bytes.NewReader(other), int64(tt.size)); !errors.Is(err, ErrContentMismatch) {
+				t.Errorf("compareBytes() with a different last byte = %v; want ErrContentMismatch", err)
+			}
+			if err := compareBytes(bytes.NewReader(data), bytes.NewReader(data[:tt.size-1]), int64(tt.size)); err == nil {
+				t.Error("compareBytes() with a short second reader = nil; want an error")
+			}
+		})
 	}
 }
 
