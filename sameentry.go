@@ -32,6 +32,8 @@ var (
 	lstatDstFunc       = lstatDst
 	sameInodeFunc      = os.SameFile
 	identityWeakFunc   = identityWeak
+	identityUsableFunc = identityUsable
+	weakFromUsableFunc = weakFromUsable
 	entryLocationsFunc = entryLocations
 )
 
@@ -60,10 +62,52 @@ type entryMatch struct {
 	cross bool
 }
 
+// sameInodeAt reports whether a and b are one entry by the filesystem's own
+// file identifiers, used when those identifiers can tell files apart. Some
+// servers report a zero volume serial, a zero file index, or an all-ones file
+// index for every file; os.SameFile then calls any two files the same, so its
+// answer is not evidence. Callers pass false to entryMatchOf in that case and
+// the path comparison decides.
+func sameInodeAt(pathA, pathB string, a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return identityUsableFunc(pathA) && identityUsableFunc(pathB) && sameInodeFunc(a, b)
+}
+
 // sameEntry reports whether src and dst must be treated as one directory entry,
 // so that removing one would remove the content the other names.
 func sameEntry(src, dst string, inodeSame bool) bool {
 	return entryMatchOf(src, dst, inodeSame).same
+}
+
+// entryMatchAt decides how src and dst relate using their stats, probing each
+// path's identity once.
+func entryMatchAt(src, dst string, a, b os.FileInfo) entryMatch {
+	if a == nil || b == nil {
+		return entryMatchOf(src, dst, false)
+	}
+	src, dst, namesMatch := locateEntryNames(src, dst)
+	srcUsable := identityUsableFunc(src)
+	dstUsable := identityUsableFunc(dst)
+	if srcUsable && dstUsable && sameInodeFunc(a, b) {
+		return entryMatch{same: true}
+	}
+	if !namesMatch {
+		return entryMatch{}
+	}
+	if !weakFromUsableFunc(dst, dstUsable) {
+		return entryMatch{}
+	}
+	return entryMatchLocations(src, dst, func() bool {
+		return weakFromUsableFunc(src, srcUsable)
+	})
+}
+
+// sameEntryAt reports whether src and dst must be treated as one directory
+// entry, using their stats and probing each path's identity once.
+func sameEntryAt(src, dst string, a, b os.FileInfo) bool {
+	return entryMatchAt(src, dst, a, b).same
 }
 
 // entryMatchOf decides how src and dst relate. inodeSame is the filesystem's own
@@ -88,19 +132,37 @@ func entryMatchOf(src, dst string, inodeSame bool) entryMatch {
 	if inodeSame {
 		return entryMatch{same: true}
 	}
-	// Two paths whose names fold differently are two entries: a position is
-	// the path's elements, so no location can match when the last element does
-	// not. A name reached through a client-side symlink is the link's own
-	// entry, so callers comparing open handles resolve the name first (see
-	// VerifiedPrefix); an alias held by the server is not visible from the
-	// client.
-	if !namesFold(filepath.Base(src), filepath.Base(dst)) {
+	src, dst, ok := locateEntryNames(src, dst)
+	if !ok {
 		return entryMatch{}
 	}
 	if !identityWeakFunc(dst) {
 		// One side weak or both local: devices are taken at face value.
 		return entryMatch{}
 	}
+	return entryMatchLocations(src, dst, func() bool {
+		return identityWeakFunc(src)
+	})
+}
+
+// locateEntryNames reports whether src and dst name one directory entry by
+// their last element, expanding Win32 alias spellings when needed.
+func locateEntryNames(src, dst string) (string, string, bool) {
+	baseSrc, baseDst := filepath.Base(src), filepath.Base(dst)
+	if !namesFold(baseSrc, baseDst) {
+		if nameNeedsExpansion(baseSrc) || nameNeedsExpansion(baseDst) {
+			src, dst = expandEntryPath(src), expandEntryPath(dst)
+			baseSrc, baseDst = filepath.Base(src), filepath.Base(dst)
+		}
+		if !namesFold(baseSrc, baseDst) {
+			return src, dst, false
+		}
+	}
+	return src, dst, true
+}
+
+// entryMatchLocations compares the positions of two paths whose names fold.
+func entryMatchLocations(src, dst string, srcWeak func() bool) entryMatch {
 	a, b, ok := entryLocationsFunc(src, dst)
 	if !ok {
 		return entryMatch{same: true}
@@ -108,13 +170,20 @@ func entryMatchOf(src, dst string, inodeSame bool) entryMatch {
 	if a.fs == b.fs {
 		return entryMatch{same: a.rel == b.rel}
 	}
-	if !identityWeakFunc(src) {
+	if !srcWeak() {
 		return entryMatch{}
 	}
 	if positionSuffix(a.rel, b.rel) || positionSuffix(b.rel, a.rel) {
 		return entryMatch{same: true, cross: true}
 	}
 	return entryMatch{}
+}
+
+// nameNeedsExpansion reports whether a directory entry name may be an alias
+// that only filesystem-specific expansion resolves: a Win32 8.3 short name, or
+// a name with trailing dots or spaces that Win32 strips.
+func nameNeedsExpansion(name string) bool {
+	return strings.ContainsRune(name, '~') || strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ")
 }
 
 // namesFold reports whether two directory entry names fold to one name: equal

@@ -3,16 +3,123 @@
 package fileflow
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/sys/windows"
 )
+
+// identityUsable reports whether path's server-reported file identifier can
+// tell two files apart. A zero volume serial, a zero file index, or an all-ones
+// file index names no file: os.SameFile then calls any two files the same, so
+// path-based identity is used instead.
+func identityUsable(path string) bool {
+	_, _, ok := fileIdentity(path)
+	return ok
+}
 
 // identityWeak reports whether the filesystem holding path reports file
 // identifiers that cannot be trusted to tell two directory entries apart.
-// Windows file indexes come from the server and identify a file across name
-// spellings, so identity evidence is taken at face value here.
-func identityWeak(string) bool {
-	return false
+func identityWeak(path string) bool {
+	return !identityUsable(path)
+}
+
+// fileIdentity reads path's volume serial and file index without following a
+// final reparse point. ok is false when the open failed or the identifier
+// cannot distinguish two files.
+func fileIdentity(path string) (vol uint32, idx uint64, ok bool) {
+	pathp, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, 0, false
+	}
+	h, err := windows.CreateFile(pathp, 0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return 0, 0, false
+	}
+	defer windows.CloseHandle(h)
+	var d windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &d); err != nil {
+		return 0, 0, false
+	}
+	idx = uint64(d.FileIndexHigh)<<32 | uint64(d.FileIndexLow)
+	vol = d.VolumeSerialNumber
+	return vol, idx, usableFileID(vol, idx)
+}
+
+// usableFileID reports whether a volume serial and file index can tell two
+// files apart. Zero and all-ones are what servers return when they have no
+// identifier to give.
+func usableFileID(vol uint32, idx uint64) bool {
+	return vol != 0 && idx != 0 && idx != ^uint64(0)
+}
+
+// weakFromUsable completes path's weak classification from an already-probed
+// usable result. On Windows the two are complements, so no second probe is
+// needed.
+func weakFromUsable(_ string, usable bool) bool {
+	return !usable
+}
+
+// settleFileID loads info's file identifier now. Windows os.Lstat defers the
+// identifier until os.SameFile first needs it, reopening the path then; a file
+// replaced in between would be read back as the new file's identifier. Loading
+// it here keeps the identifier that belongs to info.
+func settleFileID(info os.FileInfo) {
+	if info != nil {
+		_ = os.SameFile(info, info)
+	}
+}
+
+// expandEntryPath returns path's absolute form with any 8.3 short names in it
+// expanded to their long names, so a short spelling and a long spelling locate
+// one directory entry. It returns an absolute path even when expansion fails.
+func expandEntryPath(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return path
+	}
+	return longPath(abs)
+}
+
+// longPath returns path with 8.3 short names expanded and Win32 trailing dots
+// and spaces trimmed from its elements, or path cleaned that way when Windows
+// cannot expand it.
+func longPath(path string) string {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return cleanWin32Names(path)
+	}
+	buf := make([]uint16, 260)
+	for {
+		n, err := windows.GetLongPathName(p, &buf[0], uint32(len(buf)))
+		if err != nil || n == 0 {
+			return cleanWin32Names(path)
+		}
+		if int(n) < len(buf) {
+			return cleanWin32Names(windows.UTF16ToString(buf[:n]))
+		}
+		buf = make([]uint16, n+1)
+	}
+}
+
+// cleanWin32Names trims trailing dots and spaces from each element of path, as
+// Win32 does when it opens a path. Device paths keep their literal names.
+func cleanWin32Names(path string) string {
+	if strings.HasPrefix(path, `\\?\`) {
+		return path
+	}
+	parts := strings.Split(path, `\`)
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			continue
+		}
+		parts[i] = strings.TrimRight(part, ". ")
+	}
+	return strings.Join(parts, `\`)
 }
 
 // entryLocations locates src and dst within their own volumes.
@@ -39,7 +146,7 @@ func volumeRelative(path string) (entryLocation, bool) {
 	if err != nil {
 		return entryLocation{}, false
 	}
-	resolved = filepath.Clean(resolved)
+	resolved = filepath.Clean(longPath(resolved))
 	volume := filepath.VolumeName(resolved)
 	rel := strings.TrimPrefix(resolved, volume)
 	return entryLocation{fs: strings.ToLower(volume), rel: foldRel(rel)}, true

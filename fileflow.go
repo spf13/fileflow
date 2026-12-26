@@ -465,15 +465,23 @@ func sameFile(src, dst string) bool {
 	if src == dst {
 		return true
 	}
-	srcInfo, err := os.Stat(src)
+	srcName, ok := resolvedName(src)
+	if !ok {
+		return false
+	}
+	dstName, ok := resolvedName(dst)
+	if !ok {
+		return false
+	}
+	srcInfo, err := os.Stat(srcName)
 	if err != nil {
 		return false
 	}
-	dstInfo, err := os.Stat(dst)
+	dstInfo, err := os.Stat(dstName)
 	if err != nil {
 		return false
 	}
-	return sameInodeFunc(srcInfo, dstInfo)
+	return sameEntryAt(srcName, dstName, srcInfo, dstInfo)
 }
 
 // Move tries to move a file atomically using rename if possible,
@@ -646,7 +654,7 @@ func (f *Flow) resolveDst(ctx context.Context, src, dst string, verify bool) (pa
 				// opened pair decides, not the Lstat above: a destination
 				// replaced since then is a different entry, and the pair the
 				// deletion is checked against is the one the bytes came from.
-				if sameEntry(src, dst, srcInfo != nil && dstInfo != nil && sameInodeFunc(srcInfo, dstInfo)) {
+				if sameEntryAt(src, dst, srcInfo, dstInfo) {
 					return "", false, sum, nil, nil, ErrSameFile
 				}
 				if h != nil {

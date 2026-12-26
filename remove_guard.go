@@ -26,10 +26,11 @@ import (
 // removeClaim is one in-flight removal: the files its caller is about to
 // delete, the names it reserves, and the channel closed when it ends.
 type removeClaim struct {
-	infos []os.FileInfo
-	bases []string
-	weak  []bool
-	done  chan struct{}
+	infos  []os.FileInfo
+	bases  []string
+	weak   []bool
+	usable []bool
+	done   chan struct{}
 }
 
 var (
@@ -49,16 +50,23 @@ var (
 // holds no claim and retries, so a cycle of claims cannot deadlock.
 func lockRemove(ctx context.Context, paths []string, infos []os.FileInfo) (func(), error) {
 	claim := &removeClaim{
-		infos: infos,
-		bases: make([]string, len(paths)),
-		weak:  make([]bool, len(paths)),
-		done:  make(chan struct{}),
+		infos:  infos,
+		bases:  make([]string, len(paths)),
+		weak:   make([]bool, len(paths)),
+		usable: make([]bool, len(paths)),
+		done:   make(chan struct{}),
 	}
 	// Names and filesystem identity are worked out before the mutex: each is a
 	// system call, and the mutex must not span one.
 	for i, path := range paths {
-		claim.bases[i] = filepath.Base(path)
-		claim.weak[i] = infos[i] != nil && identityWeakFunc(path)
+		base := filepath.Base(path)
+		if nameNeedsExpansion(base) {
+			base = filepath.Base(expandEntryPath(path))
+		}
+		claim.bases[i] = base
+		usable := infos[i] != nil && identityUsableFunc(path)
+		claim.usable[i] = usable
+		claim.weak[i] = infos[i] != nil && weakFromUsableFunc(path, usable)
 	}
 	for {
 		removeClaimsMu.Lock()
@@ -100,7 +108,7 @@ func (c *removeClaim) release() {
 func (c *removeClaim) conflicts(other *removeClaim) bool {
 	for i, info := range c.infos {
 		for j, oinfo := range other.infos {
-			if info != nil && oinfo != nil && sameInodeFunc(info, oinfo) {
+			if c.usable[i] && other.usable[j] && sameInodeFunc(info, oinfo) {
 				return true
 			}
 			if c.weak[i] && other.weak[j] && namesFold(c.bases[i], other.bases[j]) {

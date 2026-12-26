@@ -66,7 +66,8 @@ var (
 // mounted on the machine that serves it, links or aliases on the server, and
 // two mounts of one share on a filesystem or system FileFlow does not know. It
 // knows SMB, CIFS, NFS, FUSE, AFS and 9p on Linux, and network filesystems on
-// macOS; on Windows it relies on the file IDs the server reports.
+// macOS; on Windows it uses the server's file IDs when they identify a file,
+// and otherwise compares resolved, case-folded paths from the volume root.
 func VerifyCopy(src, dest string) error {
 	_, _, err := proveCopyFunc(src, dest)
 	return err
@@ -93,7 +94,7 @@ func proveCopy(src, dest string) (srcInfo, destInfo os.FileInfo, err error) {
 	// A hard link to the source is not a second copy, and neither is a second
 	// spelling of its name on a filesystem whose inode numbers are derived
 	// from names: deleting src would then delete the only copy.
-	if sameEntry(src, dest, sameInodeFunc(srcInfo, destInfo)) {
+	if sameEntryAt(src, dest, srcInfo, destInfo) {
 		return nil, nil, fmt.Errorf("%w: %s is the same file as %s", ErrContentMismatch, dest, src)
 	}
 	if srcInfo.Size() != destInfo.Size() {
@@ -121,6 +122,7 @@ func openRegular(path string) (*os.File, os.FileInfo, error) {
 	if !entry.Mode().IsRegular() {
 		return nil, nil, fmt.Errorf("%w: %s is not a regular file", ErrContentMismatch, path)
 	}
+	settleFileID(entry)
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, nil, notProven(fmt.Errorf("verifying copy: %w", err))
@@ -131,7 +133,7 @@ func openRegular(path string) (*os.File, os.FileInfo, error) {
 		_ = f.Close()
 		return nil, nil, notProven(fmt.Errorf("verifying copy of %s: %w", path, err))
 	}
-	if !SameSnapshot(entry, info) {
+	if !sameSnapshotAt(path, entry, info) {
 		_ = f.Close()
 		return nil, nil, fmt.Errorf("%w: %s changed while opening", ErrContentMismatch, path)
 	}
@@ -149,7 +151,7 @@ func requireUnchanged(f *os.File, before os.FileInfo) error {
 	if err != nil {
 		return notProven(fmt.Errorf("verifying copy of %s: %w", f.Name(), err))
 	}
-	if !SameSnapshot(before, after) {
+	if !sameSnapshotAt(f.Name(), before, after) {
 		return fmt.Errorf("%w: %s changed during compare", ErrContentMismatch, f.Name())
 	}
 	return nil
@@ -163,6 +165,21 @@ func SameSnapshot(a, b os.FileInfo) bool {
 		return false
 	}
 	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
+// sameSnapshotAt reports whether a and b describe one file at one size and
+// modification time, where both stats come from path. When the filesystem
+// reports no usable file identifiers (a Windows server answering file index 0
+// for every file), os.SameFile claims any pair is one file, so only the size
+// and modification time are compared instead.
+func sameSnapshotAt(path string, a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if !identityUsableFunc(path) {
+		return a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+	}
+	return SameSnapshot(a, b)
 }
 
 // RemoveVerified deletes src only after comparing every byte of it with each
@@ -195,7 +212,7 @@ func RemoveVerified(src string, dests ...string) error {
 		if err != nil {
 			return err
 		}
-		if srcInfo != nil && !SameSnapshot(srcInfo, s) {
+		if srcInfo != nil && !sameSnapshotAt(src, srcInfo, s) {
 			return fmt.Errorf("%w: %s changed during verification", ErrContentMismatch, src)
 		}
 		srcInfo = s
@@ -203,7 +220,7 @@ func RemoveVerified(src string, dests ...string) error {
 			// Two destinations that locate to one entry are one copy, but a
 			// position that only matches across two shares is accepted: two
 			// backups at one relative path on two shares are separate files.
-			if m := entryMatchOf(dests[j], dest, sameInodeFunc(earlier, d)); m.same && !m.cross {
+			if m := entryMatchAt(dests[j], dest, earlier, d); m.same && !m.cross {
 				return fmt.Errorf("%w: %s is not a separate copy", ErrContentMismatch, dest)
 			}
 		}
@@ -250,7 +267,7 @@ func requireSamePath(path string, proven os.FileInfo) error {
 		return err
 	}
 	_ = f.Close()
-	if !SameSnapshot(proven, now) {
+	if !sameSnapshotAt(path, proven, now) {
 		return fmt.Errorf("%w: %s changed after it was read", ErrContentMismatch, path)
 	}
 	return nil
@@ -291,7 +308,7 @@ func VerifiedPrefix(src, dest *os.File) (int64, error) {
 	if !ok {
 		return 0, fmt.Errorf("%w: %s cannot be located", ErrContentMismatch, dest.Name())
 	}
-	if sameEntry(srcName, destName, sameInodeFunc(srcInfo, destInfo)) {
+	if sameEntryAt(srcName, destName, srcInfo, destInfo) {
 		return 0, fmt.Errorf("%w: %s is the same file as %s", ErrContentMismatch, dest.Name(), src.Name())
 	}
 	n := destInfo.Size()

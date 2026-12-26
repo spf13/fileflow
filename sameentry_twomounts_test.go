@@ -66,14 +66,17 @@ func mountTableFixture(t *testing.T) (string, func(string) (entryLocation, bool)
 // tests can model two mounts of one share without mounting anything.
 func withLocations(t *testing.T, weak func(string) bool, locate func(string) (entryLocation, bool)) {
 	t.Helper()
-	oldLoc, oldWeak := entryLocationsFunc, identityWeakFunc
+	oldLoc, oldWeak, oldWeakFrom := entryLocationsFunc, identityWeakFunc, weakFromUsableFunc
 	entryLocationsFunc = func(src, dst string) (entryLocation, entryLocation, bool) {
 		a, okA := locate(src)
 		b, okB := locate(dst)
 		return a, b, okA && okB
 	}
 	identityWeakFunc = weak
-	t.Cleanup(func() { entryLocationsFunc, identityWeakFunc = oldLoc, oldWeak })
+	weakFromUsableFunc = func(path string, _ bool) bool { return weak(path) }
+	t.Cleanup(func() {
+		entryLocationsFunc, identityWeakFunc, weakFromUsableFunc = oldLoc, oldWeak, oldWeakFrom
+	})
 }
 
 // mountFile writes data at root/mount/pos and returns the path.
@@ -265,9 +268,10 @@ func TestReplaceSymlinkToSourceOnWeakFilesystem(t *testing.T) {
 	dir := t.TempDir()
 	// The real location function, so the link's leaf is resolved the way a
 	// share client resolves it; only the weak classification is injected.
-	oldWeak := identityWeakFunc
+	oldWeak, oldWeakFrom := identityWeakFunc, weakFromUsableFunc
 	identityWeakFunc = bothWeak
-	t.Cleanup(func() { identityWeakFunc = oldWeak })
+	weakFromUsableFunc = func(string, bool) bool { return true }
+	t.Cleanup(func() { identityWeakFunc, weakFromUsableFunc = oldWeak, oldWeakFrom })
 	data := []byte("only copy")
 	src := filepath.Join(dir, "file.txt")
 	if err := os.WriteFile(src, data, 0644); err != nil {

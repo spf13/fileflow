@@ -39,8 +39,10 @@ const (
 // real.
 func withSimulatedShare(t *testing.T) {
 	t.Helper()
-	oldWeak, oldSame, oldLstat := identityWeakFunc, sameInodeFunc, lstatDstFunc
+	oldWeak, oldSame, oldLstat, oldUsable, oldWeakFrom := identityWeakFunc, sameInodeFunc, lstatDstFunc, identityUsableFunc, weakFromUsableFunc
 	identityWeakFunc = func(string) bool { return true }
+	identityUsableFunc = func(string) bool { return false }
+	weakFromUsableFunc = func(string, bool) bool { return true }
 	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return false }
 	lstatDstFunc = func(_, dst string) dstEntry {
 		info, err := os.Lstat(dst)
@@ -57,7 +59,7 @@ func withSimulatedShare(t *testing.T) {
 		return dstEntry{exists: true, regular: true}
 	}
 	t.Cleanup(func() {
-		identityWeakFunc, sameInodeFunc, lstatDstFunc = oldWeak, oldSame, oldLstat
+		identityWeakFunc, sameInodeFunc, lstatDstFunc, identityUsableFunc, weakFromUsableFunc = oldWeak, oldSame, oldLstat, oldUsable, oldWeakFrom
 	})
 }
 
@@ -78,9 +80,10 @@ func writeBoth(t *testing.T, dir string, data []byte) {
 // take their inode evidence from the real filesystem.
 func withWeakIdentity(t *testing.T, weak bool) {
 	t.Helper()
-	old := identityWeakFunc
+	old, oldFrom := identityWeakFunc, weakFromUsableFunc
 	identityWeakFunc = func(string) bool { return weak }
-	t.Cleanup(func() { identityWeakFunc = old })
+	weakFromUsableFunc = func(string, bool) bool { return weak }
+	t.Cleanup(func() { identityWeakFunc, weakFromUsableFunc = old, oldFrom })
 }
 
 func TestSameEntry(t *testing.T) {
@@ -531,10 +534,14 @@ func TestVerifiedPrefixSymlinkOnWeakFilesystem(t *testing.T) {
 	}
 	// Weak evidence: the same file opened through the link reports another
 	// inode, so only the resolved name can show they are one file.
-	oldWeak, oldSame := identityWeakFunc, sameInodeFunc
+	oldWeak, oldSame, oldUsable, oldWeakFrom := identityWeakFunc, sameInodeFunc, identityUsableFunc, weakFromUsableFunc
 	identityWeakFunc = bothWeak
+	identityUsableFunc = func(string) bool { return false }
+	weakFromUsableFunc = func(string, bool) bool { return true }
 	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return false }
-	t.Cleanup(func() { identityWeakFunc, sameInodeFunc = oldWeak, oldSame })
+	t.Cleanup(func() {
+		identityWeakFunc, sameInodeFunc, identityUsableFunc, weakFromUsableFunc = oldWeak, oldSame, oldUsable, oldWeakFrom
+	})
 
 	srcFile, err := os.Open(src)
 	if err != nil {

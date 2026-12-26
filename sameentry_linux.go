@@ -41,6 +41,27 @@ func identityWeak(path string) bool {
 	return false
 }
 
+// identityUsable reports whether path's file identifiers can be trusted. Unix
+// filesystems keep their own device and inode numbers, so they are used as is.
+func identityUsable(string) bool {
+	return true
+}
+
+// settleFileID has nothing to do off Windows: the identifier already belongs
+// to the stat.
+func settleFileID(os.FileInfo) {}
+
+// weakFromUsable completes path's weak classification off Windows, where
+// identityWeak is independent of the inode numbers.
+func weakFromUsable(path string, _ bool) bool {
+	return identityWeakFunc(path)
+}
+
+// expandEntryPath resolves no aliases off Windows; path is returned as given.
+func expandEntryPath(path string) string {
+	return path
+}
+
 // entryLocations locates src and dst within their own filesystems, reading the
 // mount table once.
 func entryLocations(src, dst string) (entryLocation, entryLocation, bool) {

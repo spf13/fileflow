@@ -25,5 +25,5 @@ func lstatDst(src, path string) dstEntry {
 	if err != nil {
 		return dstEntry{exists: true, regular: true}
 	}
-	return dstEntry{exists: true, regular: true, same: os.SameFile(srcInfo, info), size: info.Size()}
+	return dstEntry{exists: true, regular: true, same: sameEntryAt(src, path, srcInfo, info), size: info.Size()}
 }

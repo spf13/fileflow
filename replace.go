@@ -137,5 +137,5 @@ func sameFileReplace(src, dst string, srcInfo os.FileInfo) entryMatch {
 	if dstInfo.Mode()&fs.ModeSymlink != 0 {
 		return entryMatch{}
 	}
-	return entryMatchOf(src, dst, sameInodeFunc(srcInfo, dstInfo))
+	return entryMatchAt(src, dst, srcInfo, dstInfo)
 }
