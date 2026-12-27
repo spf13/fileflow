@@ -10,6 +10,12 @@ func identityUsable(string) bool {
 	return true
 }
 
+// identityUsableFile reports whether f's file identifiers can be trusted. This
+// build takes device and inode numbers at face value.
+func identityUsableFile(*os.File) bool {
+	return true
+}
+
 // settleFileID has nothing to do off Windows: the identifier already belongs
 // to the stat.
 func settleFileID(os.FileInfo) {}

@@ -40,7 +40,11 @@ func TestZeroIDShare(t *testing.T) {
 	if err := os.WriteFile(probe, []byte("probe"), 0666); err != nil {
 		t.Fatal(err)
 	}
-	vol, idx, usable := fileIdentity(probe)
+	vol, idx, err := fileIdentity(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usable := usableFileID(vol, idx)
 	if usable {
 		t.Skipf("%s reports usable file identifiers (vol=%d index=%#x); nothing to test", root, vol, idx)
 	}
@@ -381,10 +385,10 @@ func TestZeroIDShare(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !sameSnapshotAt(one, infoOne, infoOne) {
+		if !sameSnapshotAt(usable, infoOne, infoOne) {
 			t.Error("sameSnapshotAt of one path = false")
 		}
-		if sameSnapshotAt(one, infoOne, infoTwo) {
+		if sameSnapshotAt(usable, infoOne, infoTwo) {
 			t.Errorf("sameSnapshotAt treated files with different sizes as one: %d vs %d",
 				infoOne.Size(), infoTwo.Size())
 		}
@@ -447,6 +451,127 @@ func TestUsableFileID(t *testing.T) {
 				t.Errorf("usableFileID(%#x, %#x) = %v; want %v", tt.vol, tt.idx, got, tt.wantUsable)
 			}
 		})
+	}
+}
+
+// TestIdentityUsableOpenError checks that a path that cannot be opened is not
+// reported as having unusable identifiers: callers then compare only size and
+// modification time, which would accept a different file.
+func TestIdentityUsableOpenError(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
+	if !identityUsable(missing) {
+		t.Error("identityUsable(missing) = false; want true so the open error is not read as an unusable identifier")
+	}
+	if _, _, err := fileIdentity(missing); err == nil {
+		t.Error("fileIdentity(missing) error = nil; want the open error")
+	}
+}
+
+// TestSettleFileIDLoadsIdentifierNow checks that settleFileID loads the Lstat
+// identifier eagerly: os.SameFile loads a deferred identifier by reopening the
+// path, so a path removed afterwards would make it report a different file.
+func TestSettleFileIDLoadsIdentifierNow(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "file.txt")
+	if err := os.WriteFile(path, []byte("old"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settleFileID(entry)
+
+	// A stat from an open handle carries its identifier eagerly, so only
+	// entry's can still be deferred.
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(entry, other) {
+		t.Error("settleFileID left the Lstat identifier deferred; os.SameFile reopened the removed path")
+	}
+}
+
+// TestFixLongPath pins the forms fixLongPath must produce so file probes keep
+// working in deep directory trees on shares.
+func TestFixLongPath(t *testing.T) {
+	short := `C:\dir\file.txt`
+	if got := fixLongPath(short); got != short {
+		t.Errorf("fixLongPath(%q) = %q; want unchanged", short, got)
+	}
+	rel := fixLongPath("file.txt")
+	if !filepath.IsAbs(rel) || filepath.Base(rel) != "file.txt" {
+		t.Errorf("fixLongPath(relative) = %q; want an absolute file.txt path", rel)
+	}
+	longAbs := `C:\` + strings.Repeat("a", 250)
+	if got, want := fixLongPath(longAbs), `\\?\`+longAbs; got != want {
+		t.Errorf("fixLongPath(long absolute) = %q; want %q", got, want)
+	}
+	longUNC := `\\server\share\` + strings.Repeat("a", 250)
+	if got, want := fixLongPath(longUNC), `\\?\UNC\`+longUNC[2:]; got != want {
+		t.Errorf("fixLongPath(long UNC) = %q; want %q", got, want)
+	}
+	extended := `\\?\C:\` + strings.Repeat("a", 250)
+	if got := fixLongPath(extended); got != extended {
+		t.Errorf("fixLongPath(extended) = %q; want unchanged", got)
+	}
+	device := `\\.\` + strings.Repeat("a", 250)
+	if got := fixLongPath(device); got != device {
+		t.Errorf("fixLongPath(device) = %q; want unchanged", got)
+	}
+}
+
+// TestFileIdentityLongPath checks that a path over MAX_PATH still reads the
+// real volume serial and file index instead of failing into the usable=true
+// fallback that trusts os.SameFile.
+func TestFileIdentityLongPath(t *testing.T) {
+	dir := t.TempDir()
+	deep := dir
+	for len(deep) < 250 {
+		deep = filepath.Join(deep, "abcdefghij")
+	}
+	if err := os.MkdirAll(deep, 0755); err != nil {
+		t.Fatal(err)
+	}
+	long := filepath.Join(deep, "file.txt")
+	if err := os.WriteFile(long, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if len(long) < 248 {
+		t.Fatalf("test path is %d bytes; want at least 248", len(long))
+	}
+	short := filepath.Join(dir, "short.txt")
+	if err := os.WriteFile(short, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	shortVol, _, err := fileIdentity(short)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vol, idx, err := fileIdentity(long)
+	if err != nil {
+		t.Fatalf("fileIdentity(long path) error = %v; want nil", err)
+	}
+	if !usableFileID(vol, idx) {
+		t.Errorf("fileIdentity(long path) = vol %#x index %#x; want usable identifiers", vol, idx)
+	}
+	if vol == 0 || vol != shortVol {
+		t.Errorf("volume serial = %#x; want the same nonzero volume as %q (%#x)", vol, short, shortVol)
+	}
+	if !identityUsable(long) {
+		t.Error("identityUsable(long path) = false; want true")
 	}
 }
 

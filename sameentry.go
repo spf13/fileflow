@@ -29,12 +29,13 @@ import (
 // can simulate a filesystem whose inode numbers differ for two spellings of one
 // file, and two prefixes that reach one directory.
 var (
-	lstatDstFunc       = lstatDst
-	sameInodeFunc      = os.SameFile
-	identityWeakFunc   = identityWeak
-	identityUsableFunc = identityUsable
-	weakFromUsableFunc = weakFromUsable
-	entryLocationsFunc = entryLocations
+	lstatDstFunc           = lstatDst
+	sameInodeFunc          = os.SameFile
+	identityWeakFunc       = identityWeak
+	identityUsableFunc     = identityUsable
+	identityUsableFileFunc = identityUsableFile
+	weakFromUsableFunc     = weakFromUsable
+	entryLocationsFunc     = entryLocations
 )
 
 // entryLocation identifies a directory entry by its filesystem and its folded
@@ -81,18 +82,46 @@ func sameEntry(src, dst string, inodeSame bool) bool {
 	return entryMatchOf(src, dst, inodeSame).same
 }
 
-// entryMatchAt decides how src and dst relate using their stats, probing each
-// path's identity once.
+// entryMatchAt decides how src and dst relate using their stats, probing a
+// path's identity only when the comparison needs it.
 func entryMatchAt(src, dst string, a, b os.FileInfo) entryMatch {
 	if a == nil || b == nil {
 		return entryMatchOf(src, dst, false)
 	}
 	src, dst, namesMatch := locateEntryNames(src, dst)
-	srcUsable := identityUsableFunc(src)
+	if sameInodeFunc(a, b) {
+		srcUsable := identityUsableFunc(src)
+		dstUsable := identityUsableFunc(dst)
+		if srcUsable && dstUsable {
+			return entryMatch{same: true}
+		}
+		return entryMatchWeak(src, dst, namesMatch, srcUsable, dstUsable)
+	}
+	if !namesMatch {
+		return entryMatch{}
+	}
 	dstUsable := identityUsableFunc(dst)
+	if !weakFromUsableFunc(dst, dstUsable) {
+		return entryMatch{}
+	}
+	return entryMatchLocations(src, dst, func() bool {
+		return weakFromUsableFunc(src, identityUsableFunc(src))
+	})
+}
+
+// entryMatchUsable decides how src and dst relate using their stats and
+// whether each file's identifiers can tell two files apart. src and dst have
+// already been through locateEntryNames.
+func entryMatchUsable(src, dst string, namesMatch bool, a, b os.FileInfo, srcUsable, dstUsable bool) entryMatch {
 	if srcUsable && dstUsable && sameInodeFunc(a, b) {
 		return entryMatch{same: true}
 	}
+	return entryMatchWeak(src, dst, namesMatch, srcUsable, dstUsable)
+}
+
+// entryMatchWeak decides how src and dst relate when their identifiers are not
+// both usable, using already-probed usability.
+func entryMatchWeak(src, dst string, namesMatch, srcUsable, dstUsable bool) entryMatch {
 	if !namesMatch {
 		return entryMatch{}
 	}
@@ -108,6 +137,17 @@ func entryMatchAt(src, dst string, a, b os.FileInfo) entryMatch {
 // entry, using their stats and probing each path's identity once.
 func sameEntryAt(src, dst string, a, b os.FileInfo) bool {
 	return entryMatchAt(src, dst, a, b).same
+}
+
+// sameEntryAtUsable reports whether src and dst must be treated as one
+// directory entry using their stats and identity usability already read from
+// their open handles.
+func sameEntryAtUsable(src, dst string, a, b os.FileInfo, srcUsable, dstUsable bool) bool {
+	if a == nil || b == nil {
+		return entryMatchOf(src, dst, false).same
+	}
+	src, dst, namesMatch := locateEntryNames(src, dst)
+	return entryMatchUsable(src, dst, namesMatch, a, b, srcUsable, dstUsable).same
 }
 
 // entryMatchOf decides how src and dst relate. inodeSame is the filesystem's own

@@ -16,10 +16,11 @@ import (
 // instead, as it does on a real share.
 func withZeroIDShare(t *testing.T) {
 	t.Helper()
-	oldWeak, oldSame, oldLstat, oldUsable := identityWeakFunc, sameInodeFunc, lstatDstFunc, identityUsableFunc
+	oldWeak, oldSame, oldLstat, oldUsable, oldUsableFile := identityWeakFunc, sameInodeFunc, lstatDstFunc, identityUsableFunc, identityUsableFileFunc
 	identityWeakFunc = func(string) bool { return true }
 	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return true }
 	identityUsableFunc = func(string) bool { return false }
+	identityUsableFileFunc = func(*os.File) bool { return false }
 	lstatDstFunc = func(src, dst string) dstEntry {
 		info, err := os.Lstat(dst)
 		if err != nil {
@@ -38,7 +39,7 @@ func withZeroIDShare(t *testing.T) {
 		return dstEntry{exists: true, regular: true, same: sameInodeAt(src, dst, srcInfo, info), size: info.Size()}
 	}
 	t.Cleanup(func() {
-		identityWeakFunc, sameInodeFunc, lstatDstFunc, identityUsableFunc = oldWeak, oldSame, oldLstat, oldUsable
+		identityWeakFunc, sameInodeFunc, lstatDstFunc, identityUsableFunc, identityUsableFileFunc = oldWeak, oldSame, oldLstat, oldUsable, oldUsableFile
 	})
 }
 
@@ -562,10 +563,10 @@ func TestZeroIDSameSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sameSnapshotAt(one, infoOne, infoOne) {
+	if !sameSnapshotAt(false, infoOne, infoOne) {
 		t.Error("sameSnapshotAt of one path = false")
 	}
-	if sameSnapshotAt(one, nil, infoOne) || sameSnapshotAt(one, infoOne, nil) {
+	if sameSnapshotAt(false, nil, infoOne) || sameSnapshotAt(false, infoOne, nil) {
 		t.Error("sameSnapshotAt with nil argument returned true")
 	}
 	earlier := infoOne.ModTime().Add(-time.Hour)
@@ -576,7 +577,7 @@ func TestZeroIDSameSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sameSnapshotAt(one, infoOne, infoTwo) {
+	if sameSnapshotAt(false, infoOne, infoTwo) {
 		t.Error("sameSnapshotAt treated files with different modification times as one")
 	}
 }

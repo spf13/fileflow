@@ -446,6 +446,36 @@ func TestSameSnapshot(t *testing.T) {
 	}
 }
 
+// TestSameSnapshotAtFallsBackOnlyForUnusableIDs covers the two sides of the
+// snapshot check: usable identifiers must keep two distinct files of equal size
+// and modification time apart, and unusable identifiers must fall back to size
+// and time instead of trusting os.SameFile.
+func TestSameSnapshotAtFallsBackOnlyForUnusableIDs(t *testing.T) {
+	dir := t.TempDir()
+	a := verifiedFixture(t, dir, "a", []byte("aaaa"))
+	b := verifiedFixture(t, dir, "b", []byte("bbbb"))
+	at := time.Unix(1700000000, 0)
+	for _, p := range []string{a, b} {
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	infoA, err := os.Stat(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoB, err := os.Stat(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sameSnapshotAt(true, infoA, infoB) {
+		t.Error("sameSnapshotAt with usable identifiers treated two files as one")
+	}
+	if !sameSnapshotAt(false, infoA, infoB) {
+		t.Error("sameSnapshotAt with unusable identifiers did not compare size and time")
+	}
+}
+
 func TestRemoveVerifiedPostProofRemovalPreservesCause(t *testing.T) {
 	dir := t.TempDir()
 	src := verifiedFixture(t, dir, "original", []byte("aaaa"))
@@ -544,10 +574,10 @@ func TestRemoveVerifiedSourceDriftBetweenProofs(t *testing.T) {
 	// rewritten ones. Only the guard between proofs keeps src.
 	proofs := 0
 	original := proveCopyFunc
-	proveCopyFunc = func(srcPath, destPath string) (os.FileInfo, os.FileInfo, error) {
-		s, d, err := original(srcPath, destPath)
+	proveCopyFunc = func(srcPath, destPath string) (os.FileInfo, os.FileInfo, bool, error) {
+		s, d, usable, err := original(srcPath, destPath)
 		if err != nil {
-			return s, d, err
+			return s, d, usable, err
 		}
 		if proofs++; proofs == 1 {
 			if err := os.WriteFile(src, []byte("bbbb"), 0o644); err != nil {
@@ -560,7 +590,7 @@ func TestRemoveVerifiedSourceDriftBetweenProofs(t *testing.T) {
 				t.Fatalf("setting source time: %v", err)
 			}
 		}
-		return s, d, err
+		return s, d, usable, err
 	}
 	t.Cleanup(func() { proveCopyFunc = original })
 

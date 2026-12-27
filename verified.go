@@ -69,7 +69,7 @@ var (
 // macOS; on Windows it uses the server's file IDs when they identify a file,
 // and otherwise compares resolved, case-folded paths from the volume root.
 func VerifyCopy(src, dest string) error {
-	_, _, err := proveCopyFunc(src, dest)
+	_, _, _, err := proveCopyFunc(src, dest)
 	return err
 }
 
@@ -79,70 +79,73 @@ func notProven(err error) error {
 	return fmt.Errorf("%w: %w", ErrContentMismatch, err)
 }
 
-func proveCopy(src, dest string) (srcInfo, destInfo os.FileInfo, err error) {
-	srcFile, srcInfo, err := openRegular(src)
+func proveCopy(src, dest string) (srcInfo, destInfo os.FileInfo, srcUsable bool, err error) {
+	srcFile, srcInfo, srcUsable, err := openRegular(src)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	defer func() { _ = srcFile.Close() }()
-	destFile, destInfo, err := openRegular(dest)
+	destFile, destInfo, destUsable, err := openRegular(dest)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	defer func() { _ = destFile.Close() }()
 
 	// A hard link to the source is not a second copy, and neither is a second
 	// spelling of its name on a filesystem whose inode numbers are derived
 	// from names: deleting src would then delete the only copy.
-	if sameEntryAt(src, dest, srcInfo, destInfo) {
-		return nil, nil, fmt.Errorf("%w: %s is the same file as %s", ErrContentMismatch, dest, src)
+	if sameEntryAtUsable(src, dest, srcInfo, destInfo, srcUsable, destUsable) {
+		return nil, nil, false, fmt.Errorf("%w: %s is the same file as %s", ErrContentMismatch, dest, src)
 	}
 	if srcInfo.Size() != destInfo.Size() {
-		return nil, nil, fmt.Errorf("%w: %s is %d bytes, %s is %d", ErrContentMismatch, src, srcInfo.Size(), dest, destInfo.Size())
+		return nil, nil, false, fmt.Errorf("%w: %s is %d bytes, %s is %d", ErrContentMismatch, src, srcInfo.Size(), dest, destInfo.Size())
 	}
 	testHookAfterVerifyStat()
 	if err := compareBytes(srcFile, destFile, srcInfo.Size()); err != nil {
-		return nil, nil, notProven(fmt.Errorf("verifying %s against %s: %w", dest, src, err))
+		return nil, nil, false, notProven(fmt.Errorf("verifying %s against %s: %w", dest, src, err))
 	}
-	if err := requireUnchanged(srcFile, srcInfo); err != nil {
-		return nil, nil, err
+	if err := requireUnchanged(srcFile, srcInfo, srcUsable); err != nil {
+		return nil, nil, false, err
 	}
-	if err := requireUnchanged(destFile, destInfo); err != nil {
-		return nil, nil, err
+	if err := requireUnchanged(destFile, destInfo, destUsable); err != nil {
+		return nil, nil, false, err
 	}
-	return srcInfo, destInfo, nil
+	return srcInfo, destInfo, srcUsable, nil
 }
 
-// openRegular opens path only if the entry itself is a regular file.
-func openRegular(path string) (*os.File, os.FileInfo, error) {
+// openRegular opens path only if the entry itself is a regular file. usable
+// reports whether the opened file's identifiers can tell two files apart,
+// read from the open handle.
+func openRegular(path string) (*os.File, os.FileInfo, bool, error) {
 	entry, err := os.Lstat(path)
 	if err != nil {
-		return nil, nil, notProven(fmt.Errorf("verifying copy: %w", err))
+		return nil, nil, false, notProven(fmt.Errorf("verifying copy: %w", err))
 	}
 	if !entry.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("%w: %s is not a regular file", ErrContentMismatch, path)
+		return nil, nil, false, fmt.Errorf("%w: %s is not a regular file", ErrContentMismatch, path)
 	}
 	settleFileID(entry)
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, nil, notProven(fmt.Errorf("verifying copy: %w", err))
+		return nil, nil, false, notProven(fmt.Errorf("verifying copy: %w", err))
 	}
 	noCache(f)
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return nil, nil, notProven(fmt.Errorf("verifying copy of %s: %w", path, err))
+		return nil, nil, false, notProven(fmt.Errorf("verifying copy of %s: %w", path, err))
 	}
-	if !sameSnapshotAt(path, entry, info) {
+	usable := identityUsableFileFunc(f)
+	if !sameSnapshotAt(usable, entry, info) {
 		_ = f.Close()
-		return nil, nil, fmt.Errorf("%w: %s changed while opening", ErrContentMismatch, path)
+		return nil, nil, false, fmt.Errorf("%w: %s changed while opening", ErrContentMismatch, path)
 	}
-	return f, info, nil
+	return f, info, usable, nil
 }
 
 // requireUnchanged proves f ends where the compare stopped and still matches
 // the stat taken before it.
-func requireUnchanged(f *os.File, before os.FileInfo) error {
+func requireUnchanged(f *os.File, before os.FileInfo, usable bool) error {
 	var extra [1]byte
 	if n, err := f.Read(extra[:]); n != 0 || err != io.EOF {
 		return fmt.Errorf("%w: %s changed during compare", ErrContentMismatch, f.Name())
@@ -151,7 +154,7 @@ func requireUnchanged(f *os.File, before os.FileInfo) error {
 	if err != nil {
 		return notProven(fmt.Errorf("verifying copy of %s: %w", f.Name(), err))
 	}
-	if !sameSnapshotAt(f.Name(), before, after) {
+	if !sameSnapshotAt(usable, before, after) {
 		return fmt.Errorf("%w: %s changed during compare", ErrContentMismatch, f.Name())
 	}
 	return nil
@@ -168,15 +171,15 @@ func SameSnapshot(a, b os.FileInfo) bool {
 }
 
 // sameSnapshotAt reports whether a and b describe one file at one size and
-// modification time, where both stats come from path. When the filesystem
-// reports no usable file identifiers (a Windows server answering file index 0
-// for every file), os.SameFile claims any pair is one file, so only the size
+// modification time. usable says whether the filesystem's file identifiers can
+// tell two files apart; when they cannot (a Windows server answering file index
+// 0 for every file), os.SameFile claims any pair is one file, so only the size
 // and modification time are compared instead.
-func sameSnapshotAt(path string, a, b os.FileInfo) bool {
+func sameSnapshotAt(usable bool, a, b os.FileInfo) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	if !identityUsableFunc(path) {
+	if !usable {
 		return a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 	}
 	return SameSnapshot(a, b)
@@ -208,11 +211,11 @@ func RemoveVerified(src string, dests ...string) error {
 	var srcInfo os.FileInfo
 	destInfos := make([]os.FileInfo, len(dests))
 	for i, dest := range dests {
-		s, d, err := proveCopyFunc(src, dest)
+		s, d, srcUsable, err := proveCopyFunc(src, dest)
 		if err != nil {
 			return err
 		}
-		if srcInfo != nil && !sameSnapshotAt(src, srcInfo, s) {
+		if srcInfo != nil && !sameSnapshotAt(srcUsable, srcInfo, s) {
 			return fmt.Errorf("%w: %s changed during verification", ErrContentMismatch, src)
 		}
 		srcInfo = s
@@ -262,12 +265,12 @@ func RemoveVerified(src string, dests ...string) error {
 // is what asks a network server for current attributes rather than the ones
 // the client cached before a write.
 func requireSamePath(path string, proven os.FileInfo) error {
-	f, now, err := openRegular(path)
+	f, now, usable, err := openRegular(path)
 	if err != nil {
 		return err
 	}
 	_ = f.Close()
-	if !sameSnapshotAt(path, proven, now) {
+	if !sameSnapshotAt(usable, proven, now) {
 		return fmt.Errorf("%w: %s changed after it was read", ErrContentMismatch, path)
 	}
 	return nil

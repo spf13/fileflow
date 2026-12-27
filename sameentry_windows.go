@@ -13,10 +13,26 @@ import (
 // identityUsable reports whether path's server-reported file identifier can
 // tell two files apart. A zero volume serial, a zero file index, or an all-ones
 // file index names no file: os.SameFile then calls any two files the same, so
-// path-based identity is used instead.
+// path-based identity is used instead. An open or query error says nothing
+// about the identifier; trusting os.SameFile fails closed.
 func identityUsable(path string) bool {
-	_, _, ok := fileIdentity(path)
-	return ok
+	vol, idx, err := fileIdentity(path)
+	if err != nil {
+		return true
+	}
+	return usableFileID(vol, idx)
+}
+
+// identityUsableFile reports whether f's server-reported file identifier can
+// tell two files apart, reading it from the already-open handle rather than
+// opening path again. An error says nothing about the identifier; trusting
+// os.SameFile fails closed.
+func identityUsableFile(f *os.File) bool {
+	vol, idx, err := handleIdentity(windows.Handle(f.Fd()))
+	if err != nil {
+		return true
+	}
+	return usableFileID(vol, idx)
 }
 
 // identityWeak reports whether the filesystem holding path reports file
@@ -26,28 +42,60 @@ func identityWeak(path string) bool {
 }
 
 // fileIdentity reads path's volume serial and file index without following a
-// final reparse point. ok is false when the open failed or the identifier
-// cannot distinguish two files.
-func fileIdentity(path string) (vol uint32, idx uint64, ok bool) {
-	pathp, err := windows.UTF16PtrFromString(path)
+// final reparse point. err reports that the path could not be opened or
+// inspected; a zero or all-ones identifier is returned as data.
+func fileIdentity(path string) (vol uint32, idx uint64, err error) {
+	pathp, err := windows.UTF16PtrFromString(fixLongPath(path))
 	if err != nil {
-		return 0, 0, false
+		return 0, 0, err
 	}
 	h, err := windows.CreateFile(pathp, 0,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil, windows.OPEN_EXISTING,
 		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
-		return 0, 0, false
+		return 0, 0, err
 	}
 	defer windows.CloseHandle(h)
+	return handleIdentity(h)
+}
+
+// handleIdentity reads the volume serial and file index of the file the open
+// handle names.
+func handleIdentity(h windows.Handle) (vol uint32, idx uint64, err error) {
 	var d windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(h, &d); err != nil {
-		return 0, 0, false
+		return 0, 0, err
 	}
 	idx = uint64(d.FileIndexHigh)<<32 | uint64(d.FileIndexLow)
-	vol = d.VolumeSerialNumber
-	return vol, idx, usableFileID(vol, idx)
+	return d.VolumeSerialNumber, idx, nil
+}
+
+// fixLongPath returns path with the extended-length prefix Windows needs to
+// open a path over MAX_PATH, as os does for its own file calls. Short absolute
+// paths and paths already extended or addressing a device are returned
+// unchanged; relative paths are made absolute.
+func fixLongPath(path string) string {
+	if strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\??\`) {
+		return path
+	}
+	if filepath.IsAbs(path) && len(path) < 248 {
+		return path
+	}
+	if strings.HasPrefix(path, `\\.\`) {
+		return path
+	}
+	abs, err := windows.FullPath(path)
+	if err != nil {
+		return path
+	}
+	if len(abs) < 248 {
+		return abs
+	}
+	if strings.HasPrefix(abs, `\\`) {
+		return `\\?\UNC\` + abs[2:]
+	}
+	return `\\?\` + abs
 }
 
 // usableFileID reports whether a volume serial and file index can tell two

@@ -39,9 +39,10 @@ const (
 // real.
 func withSimulatedShare(t *testing.T) {
 	t.Helper()
-	oldWeak, oldSame, oldLstat, oldUsable, oldWeakFrom := identityWeakFunc, sameInodeFunc, lstatDstFunc, identityUsableFunc, weakFromUsableFunc
+	oldWeak, oldSame, oldLstat, oldUsable, oldUsableFile, oldWeakFrom := identityWeakFunc, sameInodeFunc, lstatDstFunc, identityUsableFunc, identityUsableFileFunc, weakFromUsableFunc
 	identityWeakFunc = func(string) bool { return true }
 	identityUsableFunc = func(string) bool { return false }
+	identityUsableFileFunc = func(*os.File) bool { return false }
 	weakFromUsableFunc = func(string, bool) bool { return true }
 	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return false }
 	lstatDstFunc = func(_, dst string) dstEntry {
@@ -59,7 +60,7 @@ func withSimulatedShare(t *testing.T) {
 		return dstEntry{exists: true, regular: true}
 	}
 	t.Cleanup(func() {
-		identityWeakFunc, sameInodeFunc, lstatDstFunc, identityUsableFunc, weakFromUsableFunc = oldWeak, oldSame, oldLstat, oldUsable, oldWeakFrom
+		identityWeakFunc, sameInodeFunc, lstatDstFunc, identityUsableFunc, identityUsableFileFunc, weakFromUsableFunc = oldWeak, oldSame, oldLstat, oldUsable, oldUsableFile, oldWeakFrom
 	})
 }
 
@@ -181,6 +182,39 @@ func withAliasLocations(t *testing.T) {
 		return loc, loc, true
 	}
 	t.Cleanup(func() { entryLocationsFunc = old })
+}
+
+// TestEntryMatchSkipsProbeWhenIdentityAndNameDiffer guards the common path:
+// two distinct names with different inode evidence must not probe either
+// path's identifier usability.
+func TestEntryMatchSkipsProbeWhenIdentityAndNameDiffer(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.txt")
+	b := filepath.Join(dir, "b.txt")
+	for _, p := range []string{a, b} {
+		if err := os.WriteFile(p, []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	infoA, err := os.Stat(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoB, err := os.Stat(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSame, oldUsable := sameInodeFunc, identityUsableFunc
+	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return false }
+	identityUsableFunc = func(string) bool {
+		t.Error("entryMatchAt probed identity for different names with different inodes")
+		return true
+	}
+	t.Cleanup(func() { sameInodeFunc, identityUsableFunc = oldSame, oldUsable })
+
+	if entryMatchAt(a, b, infoA, infoB).same {
+		t.Error("entryMatchAt called different files one entry")
+	}
 }
 
 func TestSameEntryAliasPrefix(t *testing.T) {
