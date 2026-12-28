@@ -80,12 +80,12 @@ func notProven(err error) error {
 }
 
 func proveCopy(src, dest string) (srcInfo, destInfo os.FileInfo, srcUsable bool, err error) {
-	srcFile, srcInfo, srcUsable, err := openRegular(src)
+	srcFile, srcInfo, srcUsable, srcEntryUsable, err := openRegular(src)
 	if err != nil {
 		return nil, nil, false, err
 	}
 	defer func() { _ = srcFile.Close() }()
-	destFile, destInfo, destUsable, err := openRegular(dest)
+	destFile, destInfo, destUsable, destEntryUsable, err := openRegular(dest)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -94,7 +94,7 @@ func proveCopy(src, dest string) (srcInfo, destInfo os.FileInfo, srcUsable bool,
 	// A hard link to the source is not a second copy, and neither is a second
 	// spelling of its name on a filesystem whose inode numbers are derived
 	// from names: deleting src would then delete the only copy.
-	if sameEntryAtUsable(src, dest, srcInfo, destInfo, srcUsable, destUsable) {
+	if sameEntryAtUsable(src, dest, srcInfo, destInfo, srcEntryUsable, destEntryUsable) {
 		return nil, nil, false, fmt.Errorf("%w: %s is the same file as %s", ErrContentMismatch, dest, src)
 	}
 	if srcInfo.Size() != destInfo.Size() {
@@ -114,33 +114,35 @@ func proveCopy(src, dest string) (srcInfo, destInfo os.FileInfo, srcUsable bool,
 }
 
 // openRegular opens path only if the entry itself is a regular file. usable
-// reports whether the opened file's identifiers can tell two files apart,
-// read from the open handle.
-func openRegular(path string) (*os.File, os.FileInfo, bool, error) {
+// reports whether the opened file's identifiers can tell two files apart for
+// snapshot checks; entryUsable reports the same for entry matching, where a
+// failed read must not authorize a distinct verdict. Both come from one probe
+// of the open handle.
+func openRegular(path string) (*os.File, os.FileInfo, bool, bool, error) {
 	entry, err := os.Lstat(path)
 	if err != nil {
-		return nil, nil, false, notProven(fmt.Errorf("verifying copy: %w", err))
+		return nil, nil, false, false, notProven(fmt.Errorf("verifying copy: %w", err))
 	}
 	if !entry.Mode().IsRegular() {
-		return nil, nil, false, fmt.Errorf("%w: %s is not a regular file", ErrContentMismatch, path)
+		return nil, nil, false, false, fmt.Errorf("%w: %s is not a regular file", ErrContentMismatch, path)
 	}
 	settleFileID(entry)
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, nil, false, notProven(fmt.Errorf("verifying copy: %w", err))
+		return nil, nil, false, false, notProven(fmt.Errorf("verifying copy: %w", err))
 	}
 	noCache(f)
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return nil, nil, false, notProven(fmt.Errorf("verifying copy of %s: %w", path, err))
+		return nil, nil, false, false, notProven(fmt.Errorf("verifying copy of %s: %w", path, err))
 	}
-	usable := identityUsableFileFunc(f)
+	usable, entryUsable := identityUsableFileFunc(f)
 	if !sameSnapshotAt(usable, entry, info) {
 		_ = f.Close()
-		return nil, nil, false, fmt.Errorf("%w: %s changed while opening", ErrContentMismatch, path)
+		return nil, nil, false, false, fmt.Errorf("%w: %s changed while opening", ErrContentMismatch, path)
 	}
-	return f, info, usable, nil
+	return f, info, usable, entryUsable, nil
 }
 
 // requireUnchanged proves f ends where the compare stopped and still matches
@@ -265,7 +267,7 @@ func RemoveVerified(src string, dests ...string) error {
 // is what asks a network server for current attributes rather than the ones
 // the client cached before a write.
 func requireSamePath(path string, proven os.FileInfo) error {
-	f, now, usable, err := openRegular(path)
+	f, now, usable, _, err := openRegular(path)
 	if err != nil {
 		return err
 	}

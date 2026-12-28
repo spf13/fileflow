@@ -20,7 +20,7 @@ func withZeroIDShare(t *testing.T) {
 	identityWeakFunc = func(string) bool { return true }
 	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return true }
 	identityUsableFunc = func(string) bool { return false }
-	identityUsableFileFunc = func(*os.File) bool { return false }
+	identityUsableFileFunc = func(*os.File) (bool, bool) { return false, false }
 	lstatDstFunc = func(src, dst string) dstEntry {
 		info, err := os.Lstat(dst)
 		if err != nil {

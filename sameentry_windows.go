@@ -10,33 +10,45 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// identityUsable reports whether path's server-reported file identifier can
-// tell two files apart. A zero volume serial, a zero file index, or an all-ones
-// file index names no file: os.SameFile then calls any two files the same, so
-// path-based identity is used instead. An open or query error says nothing
-// about the identifier; trusting os.SameFile fails closed.
+// identityUsable reports whether path's server-reported file identifier was
+// read and can tell two files apart, for entry matching. A zero volume serial,
+// a zero file index, or an all-ones file index names no file: os.SameFile then
+// calls any two files the same, so path-based identity is used instead. An
+// open or query error says nothing about the identifier, so it also reports
+// false and path comparison decides instead of trusting os.SameFile's
+// distinct verdict. The snapshot check uses identityUsableFile instead, where
+// an error trusts os.SameFile because it fails closed.
+//
+// A transient probe error can therefore diverge from os.SameFile on a normal
+// volume holding two hard links with different basenames: entry matching falls
+// back to path evidence, sees the names differ, and calls them distinct even
+// though sameInodeFunc says they are one file. That direction is accepted: it
+// errs toward not deleting src, the same as a share whose identifiers are zero.
 func identityUsable(path string) bool {
 	vol, idx, err := fileIdentity(path)
 	if err != nil {
-		return true
+		return false
 	}
 	return usableFileID(vol, idx)
 }
 
-// identityUsableFile reports whether f's server-reported file identifier can
-// tell two files apart, reading it from the already-open handle rather than
-// opening path again. An error says nothing about the identifier; trusting
-// os.SameFile fails closed.
-func identityUsableFile(f *os.File) bool {
+// identityUsableFile probes f's server-reported file identifier once and
+// reports whether it can tell two files apart for snapshot comparisons and for
+// entry matching. The two answers differ only on a probe error: trusting
+// os.SameFile fails closed for snapshots, while entry matching reports false so
+// callers compare locations instead of trusting os.SameFile's distinct verdict.
+func identityUsableFile(f *os.File) (snapshot, entry bool) {
 	vol, idx, err := handleIdentity(windows.Handle(f.Fd()))
 	if err != nil {
-		return true
+		return true, false
 	}
-	return usableFileID(vol, idx)
+	usable := usableFileID(vol, idx)
+	return usable, usable
 }
 
 // identityWeak reports whether the filesystem holding path reports file
 // identifiers that cannot be trusted to tell two directory entries apart.
+// Unreadable identifiers are treated as weak, so path comparison decides.
 func identityWeak(path string) bool {
 	return !identityUsable(path)
 }

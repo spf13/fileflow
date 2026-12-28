@@ -42,7 +42,7 @@ func withSimulatedShare(t *testing.T) {
 	oldWeak, oldSame, oldLstat, oldUsable, oldUsableFile, oldWeakFrom := identityWeakFunc, sameInodeFunc, lstatDstFunc, identityUsableFunc, identityUsableFileFunc, weakFromUsableFunc
 	identityWeakFunc = func(string) bool { return true }
 	identityUsableFunc = func(string) bool { return false }
-	identityUsableFileFunc = func(*os.File) bool { return false }
+	identityUsableFileFunc = func(*os.File) (bool, bool) { return false, false }
 	weakFromUsableFunc = func(string, bool) bool { return true }
 	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return false }
 	lstatDstFunc = func(_, dst string) dstEntry {
@@ -214,6 +214,66 @@ func TestEntryMatchSkipsProbeWhenIdentityAndNameDiffer(t *testing.T) {
 
 	if entryMatchAt(a, b, infoA, infoB).same {
 		t.Error("entryMatchAt called different files one entry")
+	}
+}
+
+// TestEntryMatchIdentityFallback pins that entry matching only authorizes a
+// distinct verdict from a successfully read usable identifier: when the probe
+// fails, matching cross-mount positions still mark one entry.
+func TestEntryMatchIdentityFallback(t *testing.T) {
+	dir := t.TempDir()
+	one := filepath.Join(dir, "one")
+	two := filepath.Join(dir, "two")
+	for _, d := range []string{one, two} {
+		if err := os.Mkdir(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := filepath.Join(one, "foo.xmp")
+	dst := filepath.Join(two, "FOO.XMP")
+	for _, p := range []string{src, dst} {
+		if err := os.WriteFile(p, []byte("only copy"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	infoSrc, err := os.Stat(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoDst, err := os.Stat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldWeak, oldSame, oldUsable, oldUsableFile, oldWeakFrom, oldLoc :=
+		identityWeakFunc, sameInodeFunc, identityUsableFunc, identityUsableFileFunc,
+		weakFromUsableFunc, entryLocationsFunc
+	t.Cleanup(func() {
+		identityWeakFunc, sameInodeFunc, identityUsableFunc, identityUsableFileFunc,
+			weakFromUsableFunc, entryLocationsFunc =
+			oldWeak, oldSame, oldUsable, oldUsableFile, oldWeakFrom, oldLoc
+	})
+	identityWeakFunc = func(string) bool { return true }
+	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return false }
+	identityUsableFunc = func(string) bool { return false }
+	identityUsableFileFunc = func(*os.File) (bool, bool) { return false, false }
+	weakFromUsableFunc = func(_ string, usable bool) bool { return !usable }
+	entryLocationsFunc = func(string, string) (entryLocation, entryLocation, bool) {
+		return entryLocation{fs: "y:", rel: "album/foo.xmp"},
+			entryLocation{fs: `\\server\share`, rel: "album/foo.xmp"}, true
+	}
+
+	if m := entryMatchAt(src, dst, infoSrc, infoDst); !m.same || !m.cross {
+		t.Errorf("entryMatchAt on unreadable identifiers = %+v; want same cross", m)
+	}
+	if !sameEntryAt(src, dst, infoSrc, infoDst) {
+		t.Error("sameEntryAt on unreadable identifiers = false; want true")
+	}
+	if !sameEntryAtUsable(src, dst, infoSrc, infoDst, false, false) {
+		t.Error("sameEntryAtUsable on unreadable identifiers = false; want true")
+	}
+	if sameEntryAtUsable(src, dst, infoSrc, infoDst, true, true) {
+		t.Error("sameEntryAtUsable with usable identifiers called two distinct files one entry")
 	}
 }
 

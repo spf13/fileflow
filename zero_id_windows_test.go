@@ -455,15 +455,49 @@ func TestUsableFileID(t *testing.T) {
 }
 
 // TestIdentityUsableOpenError checks that a path that cannot be opened is not
-// reported as having unusable identifiers: callers then compare only size and
-// modification time, which would accept a different file.
+// reported as having usable identifiers for entry matching: callers then
+// compare paths instead of trusting os.SameFile's distinct verdict.
 func TestIdentityUsableOpenError(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
-	if !identityUsable(missing) {
-		t.Error("identityUsable(missing) = false; want true so the open error is not read as an unusable identifier")
+	if identityUsable(missing) {
+		t.Error("identityUsable(missing) = true; want false so entry matching falls back to paths")
 	}
 	if _, _, err := fileIdentity(missing); err == nil {
 		t.Error("fileIdentity(missing) error = nil; want the open error")
+	}
+}
+
+// TestEntryMatchProbeErrorUsesLocations checks that a failed identity probe
+// does not authorize a distinct verdict: matching cross-mount positions still
+// mark one entry, so Move returns ErrSameFile instead of deleting src.
+func TestEntryMatchProbeErrorUsesLocations(t *testing.T) {
+	dir := t.TempDir()
+	statFile := filepath.Join(dir, "probe.txt")
+	if err := os.WriteFile(statFile, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(statFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(dir, "album", "foo.xmp")
+	dst := filepath.Join(dir, "album", "FOO.XMP")
+	oldLoc, oldSame := entryLocationsFunc, sameInodeFunc
+	entryLocationsFunc = func(string, string) (entryLocation, entryLocation, bool) {
+		return entryLocation{fs: "y:", rel: "album/foo.xmp"},
+			entryLocation{fs: `\\server\share`, rel: "album/foo.xmp"}, true
+	}
+	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return false }
+	t.Cleanup(func() { entryLocationsFunc, sameInodeFunc = oldLoc, oldSame })
+
+	if identityUsable(dst) {
+		t.Fatal("identityUsable(dst) = true; want false so the probe error is not read as usable")
+	}
+	if m := entryMatchAt(src, dst, info, info); !m.same || !m.cross {
+		t.Errorf("entryMatchAt after a probe error = %+v; want same cross", m)
+	}
+	if !sameEntryAt(src, dst, info, info) {
+		t.Error("sameEntryAt after a probe error = false; want true")
 	}
 }
 

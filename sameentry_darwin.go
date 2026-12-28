@@ -16,10 +16,10 @@ func identityUsable(string) bool {
 	return true
 }
 
-// identityUsableFile reports whether f's file identifiers can be trusted.
-// Darwin device and inode numbers are used as they are.
-func identityUsableFile(*os.File) bool {
-	return true
+// identityUsableFile probes f's file identifiers for snapshot and entry
+// matching. Darwin device and inode numbers are used as they are.
+func identityUsableFile(*os.File) (bool, bool) {
+	return true, true
 }
 
 // settleFileID has nothing to do off Windows: the identifier already belongs
