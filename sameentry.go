@@ -38,6 +38,22 @@ var (
 	entryLocationsFunc     = entryLocations
 )
 
+// identityState is what probing a file's own identifier established.
+type identityState uint8
+
+const (
+	// identityStateUsable: the identifier was read and can tell two files
+	// apart, so os.SameFile is evidence.
+	identityStateUsable identityState = iota
+	// identityStateUnusable: the identifier was read but names no file (zero
+	// or all-ones), so path comparison decides instead of os.SameFile.
+	identityStateUnusable
+	// identityStateUnknown: the probe failed and says nothing about the
+	// identifier. Entry matching treats the two files as one, so an unreadable
+	// identifier never authorizes deleting the source.
+	identityStateUnknown
+)
+
 // entryLocation identifies a directory entry by its filesystem and its folded
 // position from that filesystem's root, so one entry reached through two
 // prefixes (a bind mount, a volume firmlink, a mount reached by two paths) has
@@ -73,7 +89,12 @@ func sameInodeAt(pathA, pathB string, a, b os.FileInfo) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return identityUsableFunc(pathA) && identityUsableFunc(pathB) && sameInodeFunc(a, b)
+	aState := identityUsableFunc(pathA)
+	bState := identityUsableFunc(pathB)
+	if aState == identityStateUnknown || bState == identityStateUnknown {
+		return true
+	}
+	return aState == identityStateUsable && bState == identityStateUsable && sameInodeFunc(a, b)
 }
 
 // sameEntry reports whether src and dst must be treated as one directory entry,
@@ -92,7 +113,10 @@ func entryMatchAt(src, dst string, a, b os.FileInfo) entryMatch {
 	if sameInodeFunc(a, b) {
 		srcUsable := identityUsableFunc(src)
 		dstUsable := identityUsableFunc(dst)
-		if srcUsable && dstUsable {
+		if srcUsable == identityStateUnknown || dstUsable == identityStateUnknown {
+			return entryMatch{same: true}
+		}
+		if srcUsable == identityStateUsable && dstUsable == identityStateUsable {
 			return entryMatch{same: true}
 		}
 		return entryMatchWeak(src, dst, namesMatch, srcUsable, dstUsable)
@@ -101,35 +125,49 @@ func entryMatchAt(src, dst string, a, b os.FileInfo) entryMatch {
 		return entryMatch{}
 	}
 	dstUsable := identityUsableFunc(dst)
-	if !weakFromUsableFunc(dst, dstUsable) {
-		return entryMatch{}
-	}
-	return entryMatchLocations(src, dst, func() bool {
-		return weakFromUsableFunc(src, identityUsableFunc(src))
+	return entryMatchPath(src, dst, dstUsable, func() identityState {
+		return identityUsableFunc(src)
 	})
 }
 
 // entryMatchUsable decides how src and dst relate using their stats and
-// whether each file's identifiers can tell two files apart. src and dst have
-// already been through locateEntryNames.
-func entryMatchUsable(src, dst string, namesMatch bool, a, b os.FileInfo, srcUsable, dstUsable bool) entryMatch {
-	if srcUsable && dstUsable && sameInodeFunc(a, b) {
+// the identity evidence already read from their open handles. src and dst have
+// already been through locateEntryNames. An unknown probe treats them as one.
+func entryMatchUsable(src, dst string, namesMatch bool, a, b os.FileInfo, srcUsable, dstUsable identityState) entryMatch {
+	if srcUsable == identityStateUnknown || dstUsable == identityStateUnknown {
+		return entryMatch{same: true}
+	}
+	if srcUsable == identityStateUsable && dstUsable == identityStateUsable && sameInodeFunc(a, b) {
 		return entryMatch{same: true}
 	}
 	return entryMatchWeak(src, dst, namesMatch, srcUsable, dstUsable)
 }
 
 // entryMatchWeak decides how src and dst relate when their identifiers are not
-// both usable, using already-probed usability.
-func entryMatchWeak(src, dst string, namesMatch, srcUsable, dstUsable bool) entryMatch {
+// both usable, using already-probed evidence.
+func entryMatchWeak(src, dst string, namesMatch bool, srcUsable, dstUsable identityState) entryMatch {
 	if !namesMatch {
 		return entryMatch{}
 	}
-	if !weakFromUsableFunc(dst, dstUsable) {
+	return entryMatchPath(src, dst, dstUsable, func() identityState { return srcUsable })
+}
+
+// entryMatchPath decides how src and dst relate from path evidence when the
+// identifiers cannot both prove one entry. dstUsable is already probed; the
+// source's evidence is read only if the path comparison needs it. An unknown
+// probe on either side treats them as one.
+func entryMatchPath(src, dst string, dstUsable identityState, srcUsable func() identityState) entryMatch {
+	if dstUsable == identityStateUnknown {
+		return entryMatch{same: true}
+	}
+	switch weakFromUsableFunc(dst, dstUsable) {
+	case identityStateUnknown:
+		return entryMatch{same: true}
+	case identityStateUsable:
 		return entryMatch{}
 	}
-	return entryMatchLocations(src, dst, func() bool {
-		return weakFromUsableFunc(src, srcUsable)
+	return entryMatchLocations(src, dst, func() identityState {
+		return weakFromUsableFunc(src, srcUsable())
 	})
 }
 
@@ -140,9 +178,9 @@ func sameEntryAt(src, dst string, a, b os.FileInfo) bool {
 }
 
 // sameEntryAtUsable reports whether src and dst must be treated as one
-// directory entry using their stats and identity usability already read from
+// directory entry using their stats and identity evidence already read from
 // their open handles.
-func sameEntryAtUsable(src, dst string, a, b os.FileInfo, srcUsable, dstUsable bool) bool {
+func sameEntryAtUsable(src, dst string, a, b os.FileInfo, srcUsable, dstUsable identityState) bool {
 	if a == nil || b == nil {
 		return entryMatchOf(src, dst, false).same
 	}
@@ -176,11 +214,15 @@ func entryMatchOf(src, dst string, inodeSame bool) entryMatch {
 	if !ok {
 		return entryMatch{}
 	}
-	if !identityWeakFunc(dst) {
+	dstWeak := identityWeakFunc(dst)
+	if dstWeak == identityStateUnknown {
+		return entryMatch{same: true}
+	}
+	if dstWeak == identityStateUsable {
 		// One side weak or both local: devices are taken at face value.
 		return entryMatch{}
 	}
-	return entryMatchLocations(src, dst, func() bool {
+	return entryMatchLocations(src, dst, func() identityState {
 		return identityWeakFunc(src)
 	})
 }
@@ -202,15 +244,24 @@ func locateEntryNames(src, dst string) (string, string, bool) {
 }
 
 // entryMatchLocations compares the positions of two paths whose names fold.
-func entryMatchLocations(src, dst string, srcWeak func() bool) entryMatch {
+func entryMatchLocations(src, dst string, srcWeak func() identityState) entryMatch {
 	a, b, ok := entryLocationsFunc(src, dst)
 	if !ok {
 		return entryMatch{same: true}
 	}
 	if a.fs == b.fs {
-		return entryMatch{same: a.rel == b.rel}
+		if a.rel == b.rel {
+			return entryMatch{same: true}
+		}
+		if srcWeak() == identityStateUnknown {
+			return entryMatch{same: true}
+		}
+		return entryMatch{}
 	}
-	if !srcWeak() {
+	switch srcWeak() {
+	case identityStateUnknown:
+		return entryMatch{same: true}
+	case identityStateUsable:
 		return entryMatch{}
 	}
 	if positionSuffix(a.rel, b.rel) || positionSuffix(b.rel, a.rel) {
@@ -248,10 +299,10 @@ func foldName(name string) string {
 
 // resolvedName returns path with symlinks resolved when it is on a weak
 // filesystem, whose inode numbers cannot show a link from its target, and path
-// unchanged otherwise. It reports false when a weak-filesystem path cannot be
-// resolved.
+// unchanged otherwise. An unknown identity is resolved too, so entry matching
+// downstream can fail closed. It reports false when a path cannot be resolved.
 func resolvedName(path string) (string, bool) {
-	if !identityWeakFunc(path) {
+	if identityWeakFunc(path) == identityStateUsable {
 		return path, true
 	}
 	resolved, err := filepath.EvalSymlinks(path)

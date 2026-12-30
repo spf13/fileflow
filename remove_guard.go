@@ -64,9 +64,13 @@ func lockRemove(ctx context.Context, paths []string, infos []os.FileInfo) (func(
 			base = filepath.Base(expandEntryPath(path))
 		}
 		claim.bases[i] = base
-		usable := infos[i] != nil && identityUsableFunc(path)
-		claim.usable[i] = usable
-		claim.weak[i] = infos[i] != nil && weakFromUsableFunc(path, usable)
+		if infos[i] != nil {
+			usable := identityUsableFunc(path)
+			// Unknown identity still compares settled inode evidence for
+			// conflicts (failing closed) and also keeps name-fold matching.
+			claim.usable[i] = usable != identityStateUnusable
+			claim.weak[i] = weakFromUsableFunc(path, usable) != identityStateUsable
+		}
 	}
 	for {
 		removeClaimsMu.Lock()

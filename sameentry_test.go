@@ -40,10 +40,10 @@ const (
 func withSimulatedShare(t *testing.T) {
 	t.Helper()
 	oldWeak, oldSame, oldLstat, oldUsable, oldUsableFile, oldWeakFrom := identityWeakFunc, sameInodeFunc, lstatDstFunc, identityUsableFunc, identityUsableFileFunc, weakFromUsableFunc
-	identityWeakFunc = func(string) bool { return true }
-	identityUsableFunc = func(string) bool { return false }
-	identityUsableFileFunc = func(*os.File) (bool, bool) { return false, false }
-	weakFromUsableFunc = func(string, bool) bool { return true }
+	identityWeakFunc = func(string) identityState { return identityStateUnusable }
+	identityUsableFunc = func(string) identityState { return identityStateUnusable }
+	identityUsableFileFunc = func(*os.File) (bool, identityState) { return false, identityStateUnusable }
+	weakFromUsableFunc = func(string, identityState) identityState { return identityStateUnusable }
 	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return false }
 	lstatDstFunc = func(_, dst string) dstEntry {
 		info, err := os.Lstat(dst)
@@ -82,8 +82,12 @@ func writeBoth(t *testing.T, dir string, data []byte) {
 func withWeakIdentity(t *testing.T, weak bool) {
 	t.Helper()
 	old, oldFrom := identityWeakFunc, weakFromUsableFunc
-	identityWeakFunc = func(string) bool { return weak }
-	weakFromUsableFunc = func(string, bool) bool { return weak }
+	state := identityStateUsable
+	if weak {
+		state = identityStateUnusable
+	}
+	identityWeakFunc = func(string) identityState { return state }
+	weakFromUsableFunc = func(string, identityState) identityState { return state }
 	t.Cleanup(func() { identityWeakFunc, weakFromUsableFunc = old, oldFrom })
 }
 
@@ -206,9 +210,9 @@ func TestEntryMatchSkipsProbeWhenIdentityAndNameDiffer(t *testing.T) {
 	}
 	oldSame, oldUsable := sameInodeFunc, identityUsableFunc
 	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return false }
-	identityUsableFunc = func(string) bool {
+	identityUsableFunc = func(string) identityState {
 		t.Error("entryMatchAt probed identity for different names with different inodes")
-		return true
+		return identityStateUsable
 	}
 	t.Cleanup(func() { sameInodeFunc, identityUsableFunc = oldSame, oldUsable })
 
@@ -253,11 +257,11 @@ func TestEntryMatchIdentityFallback(t *testing.T) {
 			weakFromUsableFunc, entryLocationsFunc =
 			oldWeak, oldSame, oldUsable, oldUsableFile, oldWeakFrom, oldLoc
 	})
-	identityWeakFunc = func(string) bool { return true }
+	identityWeakFunc = func(string) identityState { return identityStateUnusable }
 	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return false }
-	identityUsableFunc = func(string) bool { return false }
-	identityUsableFileFunc = func(*os.File) (bool, bool) { return false, false }
-	weakFromUsableFunc = func(_ string, usable bool) bool { return !usable }
+	identityUsableFunc = func(string) identityState { return identityStateUnusable }
+	identityUsableFileFunc = func(*os.File) (bool, identityState) { return false, identityStateUnusable }
+	weakFromUsableFunc = func(_ string, usable identityState) identityState { return usable }
 	entryLocationsFunc = func(string, string) (entryLocation, entryLocation, bool) {
 		return entryLocation{fs: "y:", rel: "album/foo.xmp"},
 			entryLocation{fs: `\\server\share`, rel: "album/foo.xmp"}, true
@@ -269,10 +273,10 @@ func TestEntryMatchIdentityFallback(t *testing.T) {
 	if !sameEntryAt(src, dst, infoSrc, infoDst) {
 		t.Error("sameEntryAt on unreadable identifiers = false; want true")
 	}
-	if !sameEntryAtUsable(src, dst, infoSrc, infoDst, false, false) {
-		t.Error("sameEntryAtUsable on unreadable identifiers = false; want true")
+	if !sameEntryAtUsable(src, dst, infoSrc, infoDst, identityStateUnusable, identityStateUnusable) {
+		t.Error("sameEntryAtUsable on unusable identifiers = false; want true")
 	}
-	if sameEntryAtUsable(src, dst, infoSrc, infoDst, true, true) {
+	if sameEntryAtUsable(src, dst, infoSrc, infoDst, identityStateUsable, identityStateUsable) {
 		t.Error("sameEntryAtUsable with usable identifiers called two distinct files one entry")
 	}
 }
@@ -446,6 +450,34 @@ func TestMoveSameFileSymlinkedParentShare(t *testing.T) {
 
 	if _, err := Move(src, filepath.Join(link, nfdName)); !errors.Is(err, ErrSameFile) {
 		t.Fatalf("Move() error = %v; want %v", err, ErrSameFile)
+	}
+	assertContents(t, src, data)
+}
+
+// TestProbeErrorResolvesSymlinkTarget checks that an unknown identity still
+// resolves symlinks before matching: a link pointing at src is one file, so
+// Move refuses instead of renaming src and leaving the link dangling.
+func TestProbeErrorResolvesSymlinkTarget(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("only copy")
+	src := filepath.Join(dir, "src.txt")
+	if err := os.WriteFile(src, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.txt")
+	if err := os.Symlink(src, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	oldWeak, oldUsable := identityWeakFunc, identityUsableFunc
+	identityWeakFunc = func(string) identityState { return identityStateUnknown }
+	identityUsableFunc = func(string) identityState { return identityStateUnknown }
+	t.Cleanup(func() { identityWeakFunc, identityUsableFunc = oldWeak, oldUsable })
+
+	if !sameFile(src, link) {
+		t.Error("sameFile(src, symlink to src) with unknown identity = false; want true")
+	}
+	if _, err := Move(src, link); !errors.Is(err, ErrSameFile) {
+		t.Fatalf("Move(src, symlink to src) error = %v; want %v", err, ErrSameFile)
 	}
 	assertContents(t, src, data)
 }
@@ -629,9 +661,9 @@ func TestVerifiedPrefixSymlinkOnWeakFilesystem(t *testing.T) {
 	// Weak evidence: the same file opened through the link reports another
 	// inode, so only the resolved name can show they are one file.
 	oldWeak, oldSame, oldUsable, oldWeakFrom := identityWeakFunc, sameInodeFunc, identityUsableFunc, weakFromUsableFunc
-	identityWeakFunc = bothWeak
-	identityUsableFunc = func(string) bool { return false }
-	weakFromUsableFunc = func(string, bool) bool { return true }
+	identityWeakFunc = func(string) identityState { return identityStateUnusable }
+	identityUsableFunc = func(string) identityState { return identityStateUnusable }
+	weakFromUsableFunc = func(string, identityState) identityState { return identityStateUnusable }
 	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return false }
 	t.Cleanup(func() {
 		identityWeakFunc, sameInodeFunc, identityUsableFunc, weakFromUsableFunc = oldWeak, oldSame, oldUsable, oldWeakFrom

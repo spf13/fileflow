@@ -28,30 +28,30 @@ const (
 // Local filesystems keep real inode numbers, where an NFC and an NFD name are
 // two distinct files and must stay distinct; network filesystems may derive
 // them from names.
-func identityWeak(path string) bool {
+func identityWeak(path string) identityState {
 	var st unix.Statfs_t
 	if err := unix.Statfs(path, &st); err != nil {
 		// Unknown filesystem: prefer keeping a source over deleting it.
-		return true
+		return identityStateUnknown
 	}
 	switch uint32(st.Type) {
 	case smb2Magic, smbMagic, cifsMagic, nfsMagic, fuseMagic, afsMagic, ninePMagic:
-		return true
+		return identityStateUnusable
 	}
-	return false
+	return identityStateUsable
 }
 
 // identityUsable reports whether path's file identifiers can be trusted. Unix
 // filesystems keep their own device and inode numbers, so they are used as is.
-func identityUsable(string) bool {
-	return true
+func identityUsable(string) identityState {
+	return identityStateUsable
 }
 
 // identityUsableFile probes f's file identifiers for snapshot and entry
 // matching. Unix filesystems keep their own device and inode numbers, so they
 // are used as is.
-func identityUsableFile(*os.File) (bool, bool) {
-	return true, true
+func identityUsableFile(*os.File) (bool, identityState) {
+	return true, identityStateUsable
 }
 
 // settleFileID has nothing to do off Windows: the identifier already belongs
@@ -60,7 +60,7 @@ func settleFileID(os.FileInfo) {}
 
 // weakFromUsable completes path's weak classification off Windows, where
 // identityWeak is independent of the inode numbers.
-func weakFromUsable(path string, _ bool) bool {
+func weakFromUsable(path string, _ identityState) identityState {
 	return identityWeakFunc(path)
 }
 

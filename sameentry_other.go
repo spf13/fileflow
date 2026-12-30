@@ -6,14 +6,14 @@ import "os"
 
 // identityUsable reports whether path's file identifiers can be trusted. This
 // build takes device and inode numbers at face value.
-func identityUsable(string) bool {
-	return true
+func identityUsable(string) identityState {
+	return identityStateUsable
 }
 
 // identityUsableFile probes f's file identifiers for snapshot and entry
 // matching. This build takes device and inode numbers at face value.
-func identityUsableFile(*os.File) (bool, bool) {
-	return true, true
+func identityUsableFile(*os.File) (bool, identityState) {
+	return true, identityStateUsable
 }
 
 // settleFileID has nothing to do off Windows: the identifier already belongs
@@ -24,13 +24,13 @@ func settleFileID(os.FileInfo) {}
 // inode numbers that cannot be trusted to tell two directory entries apart. No
 // platform in this build was observed to alias two names of one file, so
 // identity evidence is taken at face value.
-func identityWeak(string) bool {
-	return false
+func identityWeak(string) identityState {
+	return identityStateUsable
 }
 
 // weakFromUsable completes path's weak classification off Windows, where
 // identityWeak is independent of the inode numbers.
-func weakFromUsable(path string, _ bool) bool {
+func weakFromUsable(path string, _ identityState) identityState {
 	return identityWeakFunc(path)
 }
 

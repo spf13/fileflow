@@ -454,23 +454,23 @@ func TestUsableFileID(t *testing.T) {
 	}
 }
 
-// TestIdentityUsableOpenError checks that a path that cannot be opened is not
-// reported as having usable identifiers for entry matching: callers then
-// compare paths instead of trusting os.SameFile's distinct verdict.
+// TestIdentityUsableOpenError checks that a path that cannot be opened is
+// reported as unknown for entry matching: callers then treat the files as one
+// instead of trusting os.SameFile's distinct verdict.
 func TestIdentityUsableOpenError(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
-	if identityUsable(missing) {
-		t.Error("identityUsable(missing) = true; want false so entry matching falls back to paths")
+	if got := identityUsable(missing); got != identityStateUnknown {
+		t.Errorf("identityUsable(missing) = %v; want unknown so entry matching treats the files as one", got)
 	}
 	if _, _, err := fileIdentity(missing); err == nil {
 		t.Error("fileIdentity(missing) error = nil; want the open error")
 	}
 }
 
-// TestEntryMatchProbeErrorUsesLocations checks that a failed identity probe
-// does not authorize a distinct verdict: matching cross-mount positions still
-// mark one entry, so Move returns ErrSameFile instead of deleting src.
-func TestEntryMatchProbeErrorUsesLocations(t *testing.T) {
+// TestEntryMatchProbeErrorTreatsSame checks that a failed identity probe does
+// not authorize a distinct verdict: the two paths mark one entry, so Move
+// returns ErrSameFile instead of deleting src.
+func TestEntryMatchProbeErrorTreatsSame(t *testing.T) {
 	dir := t.TempDir()
 	statFile := filepath.Join(dir, "probe.txt")
 	if err := os.WriteFile(statFile, []byte("x"), 0644); err != nil {
@@ -490,11 +490,11 @@ func TestEntryMatchProbeErrorUsesLocations(t *testing.T) {
 	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return false }
 	t.Cleanup(func() { entryLocationsFunc, sameInodeFunc = oldLoc, oldSame })
 
-	if identityUsable(dst) {
-		t.Fatal("identityUsable(dst) = true; want false so the probe error is not read as usable")
+	if got := identityUsable(dst); got != identityStateUnknown {
+		t.Fatalf("identityUsable(dst) = %v; want unknown so the probe error is not read as usable", got)
 	}
-	if m := entryMatchAt(src, dst, info, info); !m.same || !m.cross {
-		t.Errorf("entryMatchAt after a probe error = %+v; want same cross", m)
+	if m := entryMatchAt(src, dst, info, info); !m.same {
+		t.Errorf("entryMatchAt after a probe error = %+v; want same", m)
 	}
 	if !sameEntryAt(src, dst, info, info) {
 		t.Error("sameEntryAt after a probe error = false; want true")
@@ -604,8 +604,8 @@ func TestFileIdentityLongPath(t *testing.T) {
 	if vol == 0 || vol != shortVol {
 		t.Errorf("volume serial = %#x; want the same nonzero volume as %q (%#x)", vol, short, shortVol)
 	}
-	if !identityUsable(long) {
-		t.Error("identityUsable(long path) = false; want true")
+	if identityUsable(long) != identityStateUsable {
+		t.Error("identityUsable(long path) != usable; want usable")
 	}
 }
 

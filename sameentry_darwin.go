@@ -12,14 +12,14 @@ import (
 
 // identityUsable reports whether path's file identifiers can be trusted. Darwin
 // device and inode numbers are used as they are.
-func identityUsable(string) bool {
-	return true
+func identityUsable(string) identityState {
+	return identityStateUsable
 }
 
 // identityUsableFile probes f's file identifiers for snapshot and entry
 // matching. Darwin device and inode numbers are used as they are.
-func identityUsableFile(*os.File) (bool, bool) {
-	return true, true
+func identityUsableFile(*os.File) (bool, identityState) {
+	return true, identityStateUsable
 }
 
 // settleFileID has nothing to do off Windows: the identifier already belongs
@@ -33,22 +33,22 @@ func settleFileID(os.FileInfo) {}
 // os.SameFile reports false. Only filesystem types known to live on a local
 // device are trusted; everything else, including a type this list has never
 // seen, is treated as remote.
-func identityWeak(path string) bool {
+func identityWeak(path string) identityState {
 	var st unix.Statfs_t
 	if err := unix.Statfs(path, &st); err != nil {
 		// Unknown filesystem: prefer keeping a source over deleting it.
-		return true
+		return identityStateUnknown
 	}
 	switch cString(st.Fstypename[:]) {
 	case "apfs", "hfs", "exfat", "msdos", "devfs":
-		return false
+		return identityStateUsable
 	}
-	return true
+	return identityStateUnusable
 }
 
 // weakFromUsable completes path's weak classification off Windows, where
 // identityWeak is independent of the inode numbers.
-func weakFromUsable(path string, _ bool) bool {
+func weakFromUsable(path string, _ identityState) identityState {
 	return identityWeakFunc(path)
 }
 

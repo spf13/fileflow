@@ -17,10 +17,10 @@ import (
 func withZeroIDShare(t *testing.T) {
 	t.Helper()
 	oldWeak, oldSame, oldLstat, oldUsable, oldUsableFile := identityWeakFunc, sameInodeFunc, lstatDstFunc, identityUsableFunc, identityUsableFileFunc
-	identityWeakFunc = func(string) bool { return true }
+	identityWeakFunc = func(string) identityState { return identityStateUnusable }
 	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return true }
-	identityUsableFunc = func(string) bool { return false }
-	identityUsableFileFunc = func(*os.File) (bool, bool) { return false, false }
+	identityUsableFunc = func(string) identityState { return identityStateUnusable }
+	identityUsableFileFunc = func(*os.File) (bool, identityState) { return false, identityStateUnusable }
 	lstatDstFunc = func(src, dst string) dstEntry {
 		info, err := os.Lstat(dst)
 		if err != nil {
@@ -101,7 +101,7 @@ func TestZeroIDInodeEvidenceIgnored(t *testing.T) {
 
 	oldSame, oldUsable := sameInodeFunc, identityUsableFunc
 	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return true }
-	identityUsableFunc = func(string) bool { return false }
+	identityUsableFunc = func(string) identityState { return identityStateUnusable }
 	t.Cleanup(func() { sameInodeFunc, identityUsableFunc = oldSame, oldUsable })
 
 	if sameInodeAt(a, a, infoA, nil) {
@@ -110,7 +110,7 @@ func TestZeroIDInodeEvidenceIgnored(t *testing.T) {
 	if sameInodeAt(a, b, infoA, infoB) {
 		t.Error("sameInodeAt trusted file identifiers the server reports as unusable")
 	}
-	identityUsableFunc = func(string) bool { return true }
+	identityUsableFunc = func(string) identityState { return identityStateUsable }
 	if !sameInodeAt(a, b, infoA, infoB) {
 		t.Error("sameInodeAt ignored usable file identifiers")
 	}
@@ -120,7 +120,7 @@ func TestZeroIDEntryMatchPaths(t *testing.T) {
 	dir := t.TempDir()
 	withWeakIdentity(t, true)
 	oldUsable := identityUsableFunc
-	identityUsableFunc = func(string) bool { return false }
+	identityUsableFunc = func(string) identityState { return identityStateUnusable }
 	t.Cleanup(func() { identityUsableFunc = oldUsable })
 
 	t.Run("case folded", func(t *testing.T) {
@@ -630,16 +630,16 @@ func TestRemoveClaimProbesIdentityBeforeLock(t *testing.T) {
 	t.Cleanup(func() {
 		identityWeakFunc, identityUsableFunc, sameInodeFunc = oldWeak, oldUsable, oldSame
 	})
-	identityWeakFunc = func(string) bool { return false }
+	identityWeakFunc = func(string) identityState { return identityStateUsable }
 	probes := 0
-	identityUsableFunc = func(string) bool {
+	identityUsableFunc = func(string) identityState {
 		probes++
 		if !removeClaimsMu.TryLock() {
 			t.Error("identityUsableFunc called while removeClaimsMu is held")
-			return false
+			return identityStateUnknown
 		}
 		removeClaimsMu.Unlock()
-		return true
+		return identityStateUsable
 	}
 	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return true }
 
@@ -657,9 +657,9 @@ func TestRemoveClaimProbesIdentityBeforeLock(t *testing.T) {
 		t.Errorf("identityUsableFunc probes = %d; want 2 (one per claim, before the mutex)", probes)
 	}
 
-	identityUsableFunc = func(string) bool {
+	identityUsableFunc = func(string) identityState {
 		t.Error("conflicts called identityUsableFunc under removeClaimsMu")
-		return true
+		return identityStateUsable
 	}
 	claim := func(info os.FileInfo, base string, usable bool) *removeClaim {
 		return &removeClaim{
@@ -679,5 +679,46 @@ func TestRemoveClaimProbesIdentityBeforeLock(t *testing.T) {
 	}
 	if claim(infoA, "a.txt", false).conflicts(claim(infoB, "b.txt", false)) {
 		t.Error("claims with unusable identifiers conflicted on inode")
+	}
+}
+
+// TestRemoveClaimUnknownIdentityConflictsOnInode checks that a probe error
+// still serializes two claims on one file: unknown identity keeps comparing
+// the settled inode evidence for conflicts.
+func TestRemoveClaimUnknownIdentityConflictsOnInode(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.txt")
+	b := filepath.Join(dir, "b.txt")
+	for _, p := range []string{a, b} {
+		if err := os.WriteFile(p, []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	infoA, err := os.Stat(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoB, err := os.Stat(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldWeak, oldUsable, oldSame := identityWeakFunc, identityUsableFunc, sameInodeFunc
+	t.Cleanup(func() {
+		identityWeakFunc, identityUsableFunc, sameInodeFunc = oldWeak, oldUsable, oldSame
+	})
+	identityWeakFunc = func(string) identityState { return identityStateUnknown }
+	identityUsableFunc = func(string) identityState { return identityStateUnknown }
+	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return true }
+
+	unlock, err := lockRemove(context.Background(), []string{a}, []os.FileInfo{infoA})
+	if err != nil {
+		t.Fatalf("lockRemove() error = %v", err)
+	}
+	defer unlock()
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := lockRemove(canceled, []string{b}, []os.FileInfo{infoB}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("lockRemove(conflicting, canceled) error = %v; want %v", err, context.Canceled)
 	}
 }

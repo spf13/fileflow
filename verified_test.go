@@ -212,6 +212,64 @@ func TestRemoveVerifiedRefusesSameFile(t *testing.T) {
 	assertContents(t, src, data)
 }
 
+// TestProbeErrorOnDifferentNamesKeepsSource checks that an unreadable file
+// identifier never authorizes removing src: entry matching treats the files as
+// one, VerifyCopy refuses, and RemoveVerified leaves src in place. Both hard
+// links (one file) and separate files (distinct identities unreadable) are
+// covered.
+func TestProbeErrorOnDifferentNamesKeepsSource(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		link bool
+	}{
+		{"hard links", true},
+		{"separate files", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			data := []byte("same bytes")
+			alpha := verifiedFixture(t, dir, "alpha.txt", data)
+			beta := verifiedFixture(t, dir, "beta.txt", data)
+			if tt.link {
+				if err := os.Remove(beta); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Link(alpha, beta); err != nil {
+					t.Skipf("hard links unsupported: %v", err)
+				}
+			}
+			oldUsable, oldUsableFile := identityUsableFunc, identityUsableFileFunc
+			identityUsableFunc = func(string) identityState { return identityStateUnknown }
+			identityUsableFileFunc = func(*os.File) (bool, identityState) {
+				return true, identityStateUnknown
+			}
+			t.Cleanup(func() {
+				identityUsableFunc, identityUsableFileFunc = oldUsable, oldUsableFile
+			})
+
+			infoAlpha, err := os.Stat(alpha)
+			if err != nil {
+				t.Fatal(err)
+			}
+			infoBeta, err := os.Stat(beta)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !sameEntryAtUsable(alpha, beta, infoAlpha, infoBeta, identityStateUnknown, identityStateUnknown) {
+				t.Error("sameEntryAtUsable on a probe error = false; want true")
+			}
+			if err := VerifyCopy(alpha, beta); !errors.Is(err, ErrContentMismatch) {
+				t.Errorf("VerifyCopy on a probe error = %v; want ErrContentMismatch", err)
+			}
+			if err := RemoveVerified(alpha, beta); !errors.Is(err, ErrContentMismatch) {
+				t.Errorf("RemoveVerified on a probe error = %v; want ErrContentMismatch", err)
+			}
+			assertContents(t, alpha, data)
+			assertContents(t, beta, data)
+		})
+	}
+}
+
 func TestRemoveVerifiedRefusesSymlink(t *testing.T) {
 	dir := t.TempDir()
 	data := []byte("symlinked")

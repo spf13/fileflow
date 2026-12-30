@@ -115,32 +115,32 @@ func proveCopy(src, dest string) (srcInfo, destInfo os.FileInfo, srcUsable bool,
 
 // openRegular opens path only if the entry itself is a regular file. usable
 // reports whether the opened file's identifiers can tell two files apart for
-// snapshot checks; entryUsable reports the same for entry matching, where a
-// failed read must not authorize a distinct verdict. Both come from one probe
-// of the open handle.
-func openRegular(path string) (*os.File, os.FileInfo, bool, bool, error) {
+// snapshot checks; entryUsable carries the entry-matching evidence, where a
+// failed probe is unknown so it cannot authorize a distinct verdict. Both come
+// from one probe of the open handle.
+func openRegular(path string) (*os.File, os.FileInfo, bool, identityState, error) {
 	entry, err := os.Lstat(path)
 	if err != nil {
-		return nil, nil, false, false, notProven(fmt.Errorf("verifying copy: %w", err))
+		return nil, nil, false, identityStateUnknown, notProven(fmt.Errorf("verifying copy: %w", err))
 	}
 	if !entry.Mode().IsRegular() {
-		return nil, nil, false, false, fmt.Errorf("%w: %s is not a regular file", ErrContentMismatch, path)
+		return nil, nil, false, identityStateUnknown, fmt.Errorf("%w: %s is not a regular file", ErrContentMismatch, path)
 	}
 	settleFileID(entry)
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, nil, false, false, notProven(fmt.Errorf("verifying copy: %w", err))
+		return nil, nil, false, identityStateUnknown, notProven(fmt.Errorf("verifying copy: %w", err))
 	}
 	noCache(f)
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return nil, nil, false, false, notProven(fmt.Errorf("verifying copy of %s: %w", path, err))
+		return nil, nil, false, identityStateUnknown, notProven(fmt.Errorf("verifying copy of %s: %w", path, err))
 	}
 	usable, entryUsable := identityUsableFileFunc(f)
 	if !sameSnapshotAt(usable, entry, info) {
 		_ = f.Close()
-		return nil, nil, false, false, fmt.Errorf("%w: %s changed while opening", ErrContentMismatch, path)
+		return nil, nil, false, identityStateUnknown, fmt.Errorf("%w: %s changed while opening", ErrContentMismatch, path)
 	}
 	return f, info, usable, entryUsable, nil
 }

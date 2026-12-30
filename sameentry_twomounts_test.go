@@ -72,8 +72,18 @@ func withLocations(t *testing.T, weak func(string) bool, locate func(string) (en
 		b, okB := locate(dst)
 		return a, b, okA && okB
 	}
-	identityWeakFunc = weak
-	weakFromUsableFunc = func(path string, _ bool) bool { return weak(path) }
+	identityWeakFunc = func(path string) identityState {
+		if weak(path) {
+			return identityStateUnusable
+		}
+		return identityStateUsable
+	}
+	weakFromUsableFunc = func(path string, _ identityState) identityState {
+		if weak(path) {
+			return identityStateUnusable
+		}
+		return identityStateUsable
+	}
 	t.Cleanup(func() {
 		entryLocationsFunc, identityWeakFunc, weakFromUsableFunc = oldLoc, oldWeak, oldWeakFrom
 	})
@@ -269,8 +279,8 @@ func TestReplaceSymlinkToSourceOnWeakFilesystem(t *testing.T) {
 	// The real location function, so the link's leaf is resolved the way a
 	// share client resolves it; only the weak classification is injected.
 	oldWeak, oldWeakFrom := identityWeakFunc, weakFromUsableFunc
-	identityWeakFunc = bothWeak
-	weakFromUsableFunc = func(string, bool) bool { return true }
+	identityWeakFunc = func(string) identityState { return identityStateUnusable }
+	weakFromUsableFunc = func(string, identityState) identityState { return identityStateUnusable }
 	t.Cleanup(func() { identityWeakFunc, weakFromUsableFunc = oldWeak, oldWeakFrom })
 	data := []byte("only copy")
 	src := filepath.Join(dir, "file.txt")
