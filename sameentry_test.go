@@ -188,36 +188,62 @@ func withAliasLocations(t *testing.T) {
 	t.Cleanup(func() { entryLocationsFunc = old })
 }
 
-// TestEntryMatchSkipsProbeWhenIdentityAndNameDiffer guards the common path:
-// two distinct names with different inode evidence must not probe either
-// path's identifier usability.
-func TestEntryMatchSkipsProbeWhenIdentityAndNameDiffer(t *testing.T) {
+// probeEntryMatchAtStates stubs the identity seams for the two named files a
+// and b in a temp dir and returns their stats.
+func probeEntryMatchAtStates(t *testing.T, sameInode bool, state identityState) (a, b string, infoA, infoB os.FileInfo) {
+	t.Helper()
 	dir := t.TempDir()
-	a := filepath.Join(dir, "a.txt")
-	b := filepath.Join(dir, "b.txt")
+	a = filepath.Join(dir, "a.txt")
+	b = filepath.Join(dir, "b.txt")
 	for _, p := range []string{a, b} {
 		if err := os.WriteFile(p, []byte("x"), 0644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	infoA, err := os.Stat(a)
-	if err != nil {
+	var err error
+	if infoA, err = os.Stat(a); err != nil {
 		t.Fatal(err)
 	}
-	infoB, err := os.Stat(b)
-	if err != nil {
+	if infoB, err = os.Stat(b); err != nil {
 		t.Fatal(err)
 	}
 	oldSame, oldUsable := sameInodeFunc, identityUsableFunc
-	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return false }
-	identityUsableFunc = func(string) identityState {
-		t.Error("entryMatchAt probed identity for different names with different inodes")
-		return identityStateUsable
-	}
+	sameInodeFunc = func(os.FileInfo, os.FileInfo) bool { return sameInode }
+	identityUsableFunc = func(string) identityState { return state }
 	t.Cleanup(func() { sameInodeFunc, identityUsableFunc = oldSame, oldUsable })
+	return a, b, infoA, infoB
+}
 
-	if entryMatchAt(a, b, infoA, infoB).same {
-		t.Error("entryMatchAt called different files one entry")
+// TestProbeEntryMatchAtUnknownDiffBasename guards fail-closed matching: a
+// probe error must treat two different names as one entry, matching
+// sameEntryAtUsable instead of authorizing removal of source.
+func TestProbeEntryMatchAtUnknownDiffBasename(t *testing.T) {
+	a, b, infoA, infoB := probeEntryMatchAtStates(t, false, identityStateUnknown)
+	if m := entryMatchAt(a, b, infoA, infoB); !m.same {
+		t.Errorf("entryMatchAt on unknown identity = %+v; want same", m)
+	}
+	if !sameEntryAtUsable(a, b, infoA, infoB, identityStateUnknown, identityStateUnknown) {
+		t.Fatal("sameEntryAtUsable on unknown identity = false; want true")
+	}
+}
+
+// TestEntryMatchAtUsableDistinctInodes pins that readable identifiers still
+// tell two differently named files apart.
+func TestEntryMatchAtUsableDistinctInodes(t *testing.T) {
+	a, b, infoA, infoB := probeEntryMatchAtStates(t, false, identityStateUsable)
+	if m := entryMatchAt(a, b, infoA, infoB); m.same {
+		t.Errorf("entryMatchAt on usable distinct inodes = %+v; want different", m)
+	}
+}
+
+// TestEntryMatchAtNilStats pins that missing stats keep the entryMatchOf path.
+func TestEntryMatchAtNilStats(t *testing.T) {
+	a, b, infoA, infoB := probeEntryMatchAtStates(t, true, identityStateUnknown)
+	if got, want := entryMatchAt(a, b, nil, infoB), entryMatchOf(a, b, false); got != want {
+		t.Errorf("entryMatchAt with nil src stats = %+v; want entryMatchOf %+v", got, want)
+	}
+	if got, want := entryMatchAt(a, b, infoA, nil), entryMatchOf(a, b, false); got != want {
+		t.Errorf("entryMatchAt with nil dst stats = %+v; want entryMatchOf %+v", got, want)
 	}
 }
 

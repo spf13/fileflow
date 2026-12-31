@@ -103,31 +103,17 @@ func sameEntry(src, dst string, inodeSame bool) bool {
 	return entryMatchOf(src, dst, inodeSame).same
 }
 
-// entryMatchAt decides how src and dst relate using their stats, probing a
-// path's identity only when the comparison needs it.
+// entryMatchAt decides how src and dst relate using their stats and each
+// path's probed identity. An unknown probe treats them as one, so a transient
+// probe failure never authorizes removing the source.
 func entryMatchAt(src, dst string, a, b os.FileInfo) entryMatch {
 	if a == nil || b == nil {
 		return entryMatchOf(src, dst, false)
 	}
 	src, dst, namesMatch := locateEntryNames(src, dst)
-	if sameInodeFunc(a, b) {
-		srcUsable := identityUsableFunc(src)
-		dstUsable := identityUsableFunc(dst)
-		if srcUsable == identityStateUnknown || dstUsable == identityStateUnknown {
-			return entryMatch{same: true}
-		}
-		if srcUsable == identityStateUsable && dstUsable == identityStateUsable {
-			return entryMatch{same: true}
-		}
-		return entryMatchWeak(src, dst, namesMatch, srcUsable, dstUsable)
-	}
-	if !namesMatch {
-		return entryMatch{}
-	}
+	srcUsable := identityUsableFunc(src)
 	dstUsable := identityUsableFunc(dst)
-	return entryMatchPath(src, dst, dstUsable, func() identityState {
-		return identityUsableFunc(src)
-	})
+	return entryMatchUsable(src, dst, namesMatch, a, b, srcUsable, dstUsable)
 }
 
 // entryMatchUsable decides how src and dst relate using their stats and
